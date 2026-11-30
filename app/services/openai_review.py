@@ -6,9 +6,9 @@ import os
 import httpx
 from pydantic import ValidationError
 
+from app.config import OPENAI_REVIEW_MODEL as MODEL
 from app.services.review_drafts import INSTRUCTIONS, MAX_RESULT_BYTES, ReviewError, ReviewResult, output_schema
 
-MODEL = "gpt-6-astra"
 REASONING_EFFORT = "xhigh"
 DEFAULT_BUDGET_USD = 10
 MAX_INPUT_BYTES = 6_000_000

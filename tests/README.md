@@ -25,10 +25,10 @@ python -m pytest -vv
 | `test_portfolio_analytics.py` | `xirr()` basic + the overflow regression fix |
 | `test_api_smoke.py` | End-to-end API via FastAPI test client: healthz, CRUD, validation bounds, compare, field-edit/lock/resolve, location manual, upload MIME guard |
 
-AI-gated paths (`/extract`, `/verify`, `/chat`, `/market-research`) are
-deliberately not tested here — they require `ANTHROPIC_API_KEY` and
-a real network round-trip. Mock tests for those would just be testing
-the mock.
+Review tests exercise local document reading, Codex draft approval,
+citation checks, and the optional OpenAI workflow with simulated provider
+responses. They also check that retired extraction and verification calls
+leave saved evidence intact.
 
 ## CI
 

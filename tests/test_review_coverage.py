@@ -1,7 +1,10 @@
 """Review coverage must describe omissions without withholding accepted facts."""
 from types import SimpleNamespace
 
+import pytest
+
 from app.services.analysis import analysis_for_deal, build_analysis, flatten
+from app.services.financing_measures import FINANCING_KEY, financing_document_set
 from app.services.review_coverage import GROUP_REVIEWS_KEY, build_review_coverage, source_reading
 from app.services.return_schedules import active_sources_fingerprint
 
@@ -97,6 +100,55 @@ def test_refinance_balance_cannot_complete_funding_readiness():
     funding = next(check for check in build_analysis(metrics, [source()])["readiness"]["checks"] if check["key"] == "funding")
     assert funding["status"] == "checked"
     assert construction_loan in funding["paths"] and debt_path not in funding["paths"]
+
+
+@pytest.mark.parametrize("context", [
+    {"basis": "Construction loan balance at payoff"},
+    {"basis": "Modeled peak balance"},
+    {"period": "At refinance"},
+    {"basis": "Outstanding construction loan balance"},
+])
+def test_construction_fallback_with_non_funding_scope_cannot_balance_cost(context):
+    metrics = reviewed_metrics()
+    debt_path = "deal_structure.debt_amount"
+    construction_loan = "deal_structure.construction_loan_amount"
+    metrics["deal_structure"]["construction_loan_amount"] = 600_000
+    metrics["_provenance"][construction_loan] = {"status": "manual"}
+    metrics["_fact_context"] = {debt_path: {"debt_phase": "permanent"}, construction_loan: context}
+
+    checks = build_analysis(metrics, [source()])["readiness"]["checks"]
+    funding = next(check for check in checks if check["key"] == "funding")
+    assert funding["status"] == "incomplete"
+    assert set(funding["paths"]) == {debt_path, construction_loan}
+
+
+def test_financing_measure_follows_its_citation_without_blocking_a_separate_commitment():
+    metrics = reviewed_metrics()
+    documents = [source()]
+    debt_path = "deal_structure.debt_amount"
+    construction_loan = "deal_structure.construction_loan_amount"
+    metrics["deal_structure"]["construction_loan_amount"] = 600_000
+    metrics["_fact_context"] = {debt_path: {"debt_phase": "permanent"}}
+    payoff = {
+        "source_doc_id": 1, "source_document_hash": "a", "source_page": 1,
+        "source_excerpt": "Construction debt at payoff: $600,000.",
+    }
+    metrics["_provenance"][construction_loan] = {"status": "manual", **payoff}
+    metrics[FINANCING_KEY] = {
+        "version": 1, "document_set": financing_document_set(documents),
+        "measures": [{"kind": "modeled_payoff", "amount": 600_000, "citation": payoff}],
+    }
+
+    def funding():
+        return next(check for check in build_analysis(metrics, documents)["readiness"]["checks"]
+                    if check["key"] == "funding")
+
+    assert funding()["status"] == "incomplete"
+    metrics["_fact_context"][construction_loan] = {"basis": "Construction lender commitment", "currency": "USD"}
+    metrics["_provenance"][construction_loan]["source_excerpt"] = "Construction lender commitment: $600,000."
+    result = funding()
+    assert result["status"] == "checked"
+    assert construction_loan in result["paths"] and debt_path not in result["paths"]
 
 
 def test_phase_budget_is_checked_without_double_counting_aggregate_costs():

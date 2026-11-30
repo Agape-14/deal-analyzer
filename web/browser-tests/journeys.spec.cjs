@@ -39,6 +39,13 @@ async function dealPage(page, id = 1, tab) {
   await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
 }
 
+test('web readiness checks the live API through the Next.js proxy', async ({ request }) => {
+  const response = await request.get('/api/healthz/ready', { maxRedirects: 0 });
+  expect(response.status()).toBe(200);
+  expect(response.headers()['cache-control']).toContain('no-store');
+  expect(await response.json()).toEqual({ status: 'ready' });
+});
+
 test('reverse-proxy redirects use the public host and preserve the sign-in destination', async ({ browser }) => {
   const context = await browser.newContext({ storageState: { cookies: [], origins: [] } });
   try {
@@ -484,6 +491,7 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     await dealPage(page, id, 'documents');
     await page.getByRole('button', { name: 'Paste JSON', exact: true }).click();
     await page.getByRole('textbox', { name: 'Codex review JSON' }).fill(['```json', JSON.stringify(result), '```'].join('\n'));
+    const previewRequest = page.waitForRequest(request => request.url().endsWith(base + '/review/preview'));
     await page.getByRole('button', { name: 'Check pasted result', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Codex review draft' })).toBeVisible();
     const apply = page.getByRole('button', { name: 'Apply 9 values and save review', exact: true });
@@ -514,7 +522,23 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     expect(before.analysis.facts['project_details.unit_count'].value).toBeNull();
     expect(before.analysis.returns.cash_on_cash).toBeNull();
     expect(before.analysis.financing.measures).toEqual([]);
+    const previewPayload = (await previewRequest).postDataJSON();
+    const preview = page.getByRole('region', { name: 'Decision preview' });
+    for (const label of ['Funding', 'Construction budget', 'Return context', '8.9%']) {
+      await expect(preview.getByText(label, { exact: true })).toBeVisible();
+    }
+    const afterPreview = await (await page.request.get(base)).json();
+    expect(afterPreview.revision).toBe(before.revision);
+    expect(afterPreview.analysis.returns.cash_on_cash).toBeNull();
+    const workbookCandidate = draft.rows.find(row => row.path === noiPath && row.value === 2160000);
+    const changedPreviewRequest = page.waitForRequest(request => request.url().endsWith(base + '/review/preview') &&
+      request.postDataJSON().candidate_ids.includes(workbookCandidate.candidate_id));
+    await workbookValue.check();
+    expect((await changedPreviewRequest).postDataJSON().candidate_ids).toEqual([workbookCandidate.candidate_id]);
+    await conflict.getByRole('radio', { name: 'Leave open' }).check();
+    const approvalRequest = page.waitForRequest(request => request.url().endsWith(base + '/review/approve'));
     await apply.click();
+    expect((await approvalRequest).postDataJSON()).toEqual(previewPayload);
     await expect(page.getByText(/9 values applied/)).toBeVisible();
     await expect(conflict.getByRole('radio', { name: 'Leave open' })).toBeChecked();
 
@@ -811,8 +835,20 @@ test('apply a checked value directly from Questions and see it in Summary', asyn
     const checked = findings.getByRole('radio', { name: /65,000 · updated-terms.csv/ });
     await expect(checked).toBeEnabled();
     await expect(findings.getByText(/Period At closing · Investor class Class A/)).toHaveCount(2);
+    const beforePreview = await (await page.request.get(base)).json();
+    const previewRequest = page.waitForRequest(request => request.url().endsWith(base + '/review/preview'));
     await checked.check();
+    const previewPayload = (await previewRequest).postDataJSON();
+    expect(previewPayload).toMatchObject({ expected_revision: beforePreview.revision, paths: [], finding_ids: [] });
+    expect(previewPayload.candidate_ids).toHaveLength(1);
+    const preview = findings.getByRole('region', { name: 'Decision preview' });
+    await expect(preview.getByText('Funding', { exact: true })).toBeVisible();
+    expect((await (await page.request.get(base)).json()).revision).toBe(beforePreview.revision);
+    const resolveRequest = page.waitForRequest(request => request.url().endsWith(`/review/findings/${draft.findings[0].id}/resolve`));
     await findings.getByRole('button', { name: 'Apply checked value', exact: true }).click();
+    expect((await resolveRequest).postDataJSON()).toMatchObject({
+      action: 'apply_value', draft_id: previewPayload.draft_id, candidate_id: previewPayload.candidate_ids[0],
+    });
     await expect(findings.getByText('Checked value applied', { exact: true })).toBeVisible();
     await page.getByRole('tab', { name: 'Summary', exact: true }).click();
     await expect(page.getByText('$65K', { exact: true }).first()).toBeVisible();
@@ -951,33 +987,37 @@ test('failed assistant request retains question and can be retried', async ({ pa
   await expect(page.getByText(/Minimum investment: unspecified 25,000/).last()).toBeVisible();
 });
 
-test('paid review pause is visible while saved documents and free source lookup work', async ({ page }) => {
-  const message = 'Paid AI review is paused until extraction validation is complete. Document reading, saved analyses, calculations, exports and source lookup remain available.';
-  await page.route('**/api/healthz', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 'degraded', environment: { anthropic: { configured: false, paused: true, message } } }) }));
+test('a missing OpenAI key leaves Codex and source lookup available', async ({ page }) => {
+  const message = 'Set the OpenAI API project key to enable credit-based review. Review with Codex is available in Documents.';
+  await page.route('**/api/healthz', route => route.fulfill({ json: { status: 'degraded', environment: { openai: { configured: false, message } } } }));
   await dealPage(page, 1, 'documents');
   await expect(page.getByRole('link', { name: 'Review with Codex', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Review documents', exact: true })).toHaveCount(0);
   await page.getByText('Some automatic checks are unavailable. Saved evidence still works.', { exact: true }).click();
-  await expect(page.getByText(message, { exact: true })).toBeVisible();
+  await expect(page.getByRole('alert').getByText(message, { exact: true })).toBeVisible();
+  await page.getByText('Review options', { exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Review with API credits', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Choose files', exact: true })).toBeEnabled();
   await page.getByRole('tab', { name: /Assistant/ }).click();
   await expect(page.getByPlaceholder('Ask about accepted returns, terms or missing evidence…')).toBeVisible();
 });
 
-test('completed document review restores controls after Strict Mode setup', async ({ page }) => {
-  await page.route('**/api/healthz', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 'ok', environment: { anthropic: { configured: true } } }) }));
-  // Test the browser lifecycle only. The provider/review worker is disabled
-  // in this harness; no extraction request leaves the disposable test app.
-  await page.route('**/api/deals/1/review', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 'queued' }) }));
-  await page.route('**/api/deals/1/quality', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ pipeline: { status: 'complete', step: 'score' } }) }));
-  await dealPage(page);
-  const tools = page.locator('details#analyst-tools');
-  await tools.locator('summary').click();
-  const button = tools.getByRole('button', { name: 'Review documents again', exact: true });
-  if (!(await button.isVisible())) await tools.locator('summary').click();
+test('the OpenAI credit review queues only after the user requests it', async ({ page }) => {
+  await page.route('**/api/healthz', route => route.fulfill({ json: { status: 'ok', environment: { openai: { configured: true } } } }));
+  const requests = [];
+  await page.route('**/api/deals/1/review', route => {
+    requests.push(route.request().method());
+    return route.fulfill({ json: { status: 'queued' } });
+  });
+  await dealPage(page, 1, 'documents');
+  await expect(page.getByRole('link', { name: 'Review with Codex', exact: true })).toBeVisible();
+  await page.getByText('Review options', { exact: true }).click();
+  const button = page.getByRole('button', { name: 'Review with API credits', exact: true });
+  await expect(button).toBeEnabled();
+  expect(requests).toEqual([]);
   await button.click();
-  await expect(page.getByText('Document review complete', { exact: true }).last()).toBeVisible();
-  if (!(await button.isVisible())) await tools.locator('summary').click();
+  await expect(page.getByText('OpenAI review queued', { exact: true })).toBeVisible();
+  expect(requests).toEqual(['POST']);
   await expect(button).toBeEnabled();
 });
 

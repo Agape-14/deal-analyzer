@@ -218,7 +218,7 @@ async def test_document_reprocess_waits_for_active_review(client, monkeypatch, s
     assert uploaded.status_code == 200, uploaded.text
     doc_id = uploaded.json()["id"]
     async with async_session() as db:
-        await enqueue_review(db, deal)
+        await enqueue_review(db, deal, mode="read")
         job = await db.get(ReviewJob, deal)
         job.status = status
         await db.commit()

@@ -9,6 +9,7 @@ import type { ReturnCrosscheck, ReviewCoverageGroup, SourceFinding } from "@/lib
 import { EvidenceViewer } from "./evidence-viewer";
 import { coverageLabels } from "./review-coverage";
 import { ReturnCrosscheckDetails } from "./return-crosscheck";
+import { ReviewSelectionActions, type ReviewSelection } from "./review-selection-preview";
 
 const CODEX_LINK = "codex://new?prompt=" + encodeURIComponent(
   "I will attach a Deal Analyzer review packet. Follow its instructions and output schema. Check each quote and compare the figures across sources. Return one JSON code block so I can use Paste JSON in Deal Analyzer.",
@@ -193,6 +194,11 @@ export function ReviewDraftPanel({ dealId, revision, refreshKey, source }: {
   const ready = source.status === "ready";
   const hasDraft = Boolean(draft && !draft.stale);
   const waitingForDraft = !state || (revision != null && state.revision < revision);
+  const selection: ReviewSelection | null = ready && draft && !draft.stale && state && !waitingForDraft && (selectedValueCount > 0 || savingReview)
+    ? {
+      draft_id: draft.id, expected_revision: state.revision, paths: [...selected], candidate_ids: selectedCandidateIds,
+      coverage_groups: [...selectedCoverage], finding_ids: [...selectedFindings], apply_return_crosscheck: applyCheck,
+    } : null;
   let step: ReviewStep = handoff;
   if (!ready) step = "sources";
   else if (waitingForDraft) step = loadError ? "retry" : "load";
@@ -272,16 +278,13 @@ export function ReviewDraftPanel({ dealId, revision, refreshKey, source }: {
   }
 
   async function approve() {
-    if (busy.current || !ready || !draft || draft.stale || !state || waitingForDraft || (!selectedValueCount && !savingReview)) return;
+    if (busy.current || !selection) return;
     busy.current = true;
     setOperation("approve");
     setError("");
     setMessage("");
     try {
-      const result = await api.post<ReviewState & { applied: number; coverage_applied?: number; findings_applied?: number; return_crosscheck_applied?: boolean }>(base + "/approve", {
-        draft_id: draft.id, expected_revision: state.revision, paths: [...selected], candidate_ids: selectedCandidateIds, coverage_groups: [...selectedCoverage],
-        finding_ids: [...selectedFindings], apply_return_crosscheck: applyCheck,
-      });
+      const result = await api.post<ReviewState & { applied: number; coverage_applied?: number; findings_applied?: number; return_crosscheck_applied?: boolean }>(base + "/approve", selection);
       setState(result);
       setSaved(result.draft == null);
       setShowPaste(false);
@@ -554,10 +557,12 @@ export function ReviewDraftPanel({ dealId, revision, refreshKey, source }: {
                     {draft.return_crosscheck.value && <ReturnCrosscheckDetails check={draft.return_crosscheck.value} />}
                   </fieldset>
                 )}
-                <Button size="sm" type="button" variant={step === "approve" ? "default" : "outline"}
-                  disabled={(!selectedValueCount && !savingReview) || !ready || working || waitingForDraft} onClick={() => void approve()}>
-                  {selectedValueCount ? `Apply ${selectedValueCount} ${selectedValueCount === 1 ? "value" : "values"}${savingReview ? " and save review" : ""}` : savingReview ? "Save review" : "Apply selected values"}
-                </Button>
+                <ReviewSelectionActions dealId={dealId} selection={working ? null : selection}>
+                  <Button size="sm" type="button" variant={step === "approve" ? "default" : "outline"}
+                    disabled={!selection || working} onClick={() => void approve()}>
+                    {selectedValueCount ? `Apply ${selectedValueCount} ${selectedValueCount === 1 ? "value" : "values"}${savingReview ? " and save review" : ""}` : savingReview ? "Save review" : "Apply selected values"}
+                  </Button>
+                </ReviewSelectionActions>
               </>
             )}
         </div>

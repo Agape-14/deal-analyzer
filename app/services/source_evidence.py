@@ -16,6 +16,80 @@ def normalized_text(value):
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(value or ""))).strip().casefold()
 
 
+_RETURN_LABELS = {
+    "irr": r"\birr\b|\binternal rate of return\b",
+    "cash_on_cash": r"\bcash[\s-]+on[\s-]+cash\b",
+    "equity_multiple": r"\bequity multiple\b|\bmoic\b|\bmultiple on invested capital\b",
+    "distribution_yield": r"\bdistribution yield\b",
+}
+_DEBT_PHASES = {phase: rf"\b{phase} (?:loan|debt|financing|lender)\b" for phase in ("construction", "permanent", "bridge")}
+_DEBT_BASES = {
+    "commitment": r"\b(?:loan|lender|debt) commitment\b",
+    "draw": r"\b(?:loan|debt) draws?\b",
+    "peak balance": r"\bpeak\b[^.()|]{0,30}\bbalance\b",
+    "payoff": r"\bpay[\s-]*off\b",
+    "refinance": r"\brefi(?:nanc(?:e[ds]?|ing))?\b",
+}
+_INVESTOR_ROLES = {"lp": r"\b(?:lp|limited partners?)\b", "gp": r"\b(?:gp|general partners?)\b"}
+_NAMED_CLASS = r"\bclass\s+([a-z](?:\d+)?|\d+|[ivx]{2,5})\b"
+_PERIODS = (r"\byear\s+(\d{1,2})\b", r"\bfy\s*(\d{4})\b", r"\bafter\s+(\d{1,2})\s+years?\b")
+
+
+def _scope_text(citation):
+    quote = citation.get("source_excerpt") or ""
+    if cell := citation.get("source_cell"):
+        row = re.search(r"\d+$", cell)
+        if row:
+            quote = " ".join(re.findall(
+                rf"(?<!\w)[A-Z]{{1,3}}{row[0]}\s*=\s*([^|\r\n]+)", quote, re.I,
+            ))
+    return normalized_text(f"{quote} {citation.get('source_column_label') or ''}")
+
+
+def _identified_labels(text, labels):
+    return {label for label, pattern in labels.items() if re.search(pattern, text)}
+
+
+def _explicit_mismatch(expected, observed):
+    return len(expected) == len(observed) == 1 and expected != observed
+
+
+def fact_scope_error(path, identity, citation):
+    """Catch explicit source contradictions while allowing unstructured citations."""
+    if path in {"deal_structure.debt_amount", "deal_structure.construction_loan_amount", "deal_structure.permanent_loan_amount"}:
+        label = _scope_text(citation)
+        phase = normalized_text(identity.debt_phase)
+        if phase in _DEBT_PHASES and _explicit_mismatch({phase}, _identified_labels(label, _DEBT_PHASES)):
+            return "The cited label describes a different financing phase. Check the loan or debt type."
+        basis = normalized_text(identity.basis)
+        expected = _identified_labels(basis, _DEBT_BASES)
+        if basis in {"commitment", "draw", "peak balance"}:
+            expected.add(basis)
+        if _explicit_mismatch(expected, _identified_labels(label, _DEBT_BASES)):
+            return "The cited label measures a different debt amount. Check the commitment, draw, balance or payoff basis."
+        return ""
+
+    if not path.startswith("target_returns.") or identity.metric not in _RETURN_LABELS:
+        return ""
+    label = _scope_text(citation)
+    if _explicit_mismatch({identity.metric}, _identified_labels(label, _RETURN_LABELS)):
+        return "The cited label describes a different return metric. Check the IRR, cash yield or multiple."
+    investor = normalized_text(identity.investor_class)
+    named = set(re.findall(_NAMED_CLASS, investor))
+    named_source = set(re.findall(_NAMED_CLASS, label))
+    if _explicit_mismatch(named, named_source) or _explicit_mismatch(
+        _identified_labels(investor, _INVESTOR_ROLES), _identified_labels(label, _INVESTOR_ROLES),
+    ):
+        return "The cited label names a different investor class. Check whose return this is."
+    basis = normalized_text(identity.basis)
+    if _explicit_mismatch(set(re.findall(r"\b(net|gross)\b", basis)), set(re.findall(r"\b(net|gross)\b", label))):
+        return "The cited label uses a different net or gross return basis."
+    period = normalized_text(identity.period)
+    if any(_explicit_mismatch(set(re.findall(pattern, period)), set(re.findall(pattern, label))) for pattern in _PERIODS):
+        return "The cited label shows a different return period."
+    return ""
+
+
 def numeric_quote_error(value, citation, *, allow_workbook_ratio=True):
     """A source quote must at least contain the audited number, with rounding.
 

@@ -43,7 +43,6 @@ from app.auth import (
 )
 from app.rate_limit import describe_policies
 from app.services.json_parser_guard import install_deal_verifier_json_guard
-from app.services.pipeline_runner import start_pipeline_runner, stop_pipeline_runner
 from app.routers import analysis as analysis_router
 from app.routers import financing_measures as financing_measures_router
 from app.routers import review_drafts as review_drafts_router
@@ -94,7 +93,6 @@ async def lifespan(app: FastAPI):
     else:
         log.warning("[auth] %s", auth.get("message"))
     workers_enabled = os.getenv("REVIEW_WORKERS_ENABLED", "1").lower() not in {"0", "false", "no"}
-    pipeline_task = start_pipeline_runner() if workers_enabled else None
     review_task = start_review_worker() if workers_enabled else None
     cleanup_task = asyncio.create_task(document_cleanup_worker(deal_uploads.UPLOAD_DIR))
     backfill_task = None
@@ -119,8 +117,6 @@ async def lifespan(app: FastAPI):
                 await backfill_task
         if review_task:
             await stop_review_worker(review_task)
-        if pipeline_task:
-            await stop_pipeline_runner(pipeline_task)
 
 
 app = FastAPI(title="Kenyon Investment Dashboard", version="1.0.0", lifespan=lifespan)
@@ -256,8 +252,8 @@ async def healthz():
 
     Returns:
       - status: "ok" | "degraded" — degraded if any required env is missing
-      - models: active Anthropic model assignments
-      - environment: per-service configuration status (anthropic, brave, db)
+      - models: configured API review model if one is enabled
+      - environment: per-service configuration status
         each with a human-readable `message` when misconfigured.
 
     A dashboard banner can consume this to warn users before they click a
@@ -266,8 +262,7 @@ async def healthz():
     """
     env = environment_status()
     auth = describe_auth()
-    degraded = any(not info.get("configured", True) for name, info in env.items()
-                   if name != "anthropic" or not {"openai", "codex"}.intersection(env))
+    degraded = any(not info.get("configured", True) for name, info in env.items() if name != "anthropic")
     # Auth being off isn't a crash but it's a real security concern — surface
     # it on healthz so the banner can warn even on an otherwise clean deploy.
     if not auth.get("enabled"):

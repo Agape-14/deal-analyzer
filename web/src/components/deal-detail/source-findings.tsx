@@ -9,6 +9,7 @@ import { api } from "@/lib/api";
 import { useCurrentUser } from "@/lib/auth-client";
 import type { DealDetail, FindingValue, SourceFinding } from "@/lib/types";
 import { EvidenceViewer } from "./evidence-viewer";
+import { ReviewSelectionActions, type ReviewSelection } from "./review-selection-preview";
 
 type FindingResolution = { revision: number; findings: SourceFinding[] };
 type FindingOption = FindingValue & { candidate_id: string; source_index: number };
@@ -87,6 +88,11 @@ function FindingCard({ finding, dealId, revision, canEdit, onSaved }: {
   const draftId = !changed ? options?.draft_id : null;
   const selectedValue = draftId ? options?.choices.find(option => choice === `source:${option.source_index}`) : undefined;
   const readyToSave = Boolean(choice) && !checking && !changed;
+  const previewSelection: ReviewSelection | null = !saving && readyToSave && selectedValue && draftId && revision
+    ? {
+      draft_id: draftId, expected_revision: revision, paths: [], candidate_ids: [selectedValue.candidate_id],
+      coverage_groups: [], finding_ids: [], apply_return_crosscheck: false,
+    } : null;
 
   useEffect(() => {
     if (!editing || !canEdit || !conflict || finding.status === "needs_review") return;
@@ -188,10 +194,10 @@ function FindingCard({ finding, dealId, revision, canEdit, onSaved }: {
               className="mt-1 block w-full rounded-md border border-border bg-background p-2 text-sm font-normal" />
           </label>
           {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
-          <div className="flex gap-2">
+          <ReviewSelectionActions dealId={dealId} selection={previewSelection}>
             <Button type="submit" size="sm" disabled={saving || !readyToSave}>{selectedValue ? "Apply checked value" : "Save decision"}</Button>
             <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setEditing(false)}>Cancel</Button>
-          </div>
+          </ReviewSelectionActions>
         </form>
       ) : (
         <Button size="sm" variant="outline" onClick={() => {

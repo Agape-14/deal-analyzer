@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable
+from typing import Any
 
 from app.services.data_integrity import ANALYST_REVIEW_RECORD_KEYS
 
@@ -389,15 +389,6 @@ def install_deal_verifier_json_guard() -> None:
     """Patch review-time parsing and metric-shape normalization at startup."""
     from app.services import canonical_metrics, data_integrity, deal_extractor, deal_scorer, deal_validator, deal_verifier, math_checker
 
-    current_parse: Callable[[str], Any] = deal_verifier._parse_json_defensively
-    if not getattr(current_parse, "_json_object_guard", False):
-        def guarded_parse(text: str) -> dict:
-            parsed = current_parse(text)
-            return _coerce_json_object(parsed, context="Claude response")
-
-        guarded_parse._json_object_guard = True  # type: ignore[attr-defined]
-        deal_verifier._parse_json_defensively = guarded_parse
-
     current_post_process = deal_extractor._post_process_metrics
     if not getattr(current_post_process, "_metrics_tree_guard", False):
         def guarded_post_process(metrics: dict) -> None:
@@ -497,14 +488,8 @@ def install_deal_verifier_json_guard() -> None:
         guarded_ensure_metrics_dict._metrics_tree_guard = True  # type: ignore[attr-defined]
         deal_pipeline._ensure_metrics_dict = guarded_ensure_metrics_dict
 
-    deal_pipeline.score_deal = deal_scorer.score_deal
-    deal_pipeline.validate_deal_metrics = deal_validator.validate_deal_metrics
-    deal_pipeline.run_math_checks = math_checker.run_math_checks
-
     # deal_pipeline imports several functions directly. Rebind those route-level
     # names so startup/import order cannot bypass the guard.
-    deal_pipeline.smart_merge = data_integrity.smart_merge
     deal_pipeline.quality_summary = data_integrity.quality_summary
     deal_pipeline.staleness_flags = data_integrity.staleness_flags
     deal_pipeline.annotate_canonical_metrics = canonical_metrics.annotate_canonical_metrics
-    deal_pipeline.verify_deal_metrics = deal_verifier.verify_deal_metrics

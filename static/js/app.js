@@ -1204,11 +1204,10 @@ function renderDueDiligenceTab(flags, uc) {
   flagsHTML += `
     <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap;">
       <button class="btn btn-secondary btn-sm" onclick="runValidation()">🔄 Re-run Validation</button>
-      <button class="btn btn-primary btn-sm" onclick="runVerification()" id="btn-verify">🔍 Verify Against Source</button>
+      <a class="btn btn-primary btn-sm" href="/deals/${currentDealId}?tab=documents#codex-review">Review in Documents</a>
       <button class="btn btn-secondary btn-sm" onclick="runMathCheck()" id="btn-math">🧮 Math Check</button>
     </div>
     <div id="math-check-results" style="margin-top:12px;"></div>
-    <div id="verification-results" style="margin-top:16px;"></div>
   `;
 
   document.getElementById('tab-diligence').innerHTML = flagsHTML;
@@ -1311,152 +1310,12 @@ async function runMathCheck() {
   }
 }
 
-async function runVerification() {
-  if (!currentDealId) return;
-  const btn = document.getElementById('btn-verify');
-  const resultsDiv = document.getElementById('verification-results');
-  if (btn) btn.disabled = true;
-  if (btn) btn.textContent = '🔍 Verifying (this takes ~30s)...';
-  if (resultsDiv) resultsDiv.innerHTML = '<div style="padding:12px;color:var(--text-muted);">Sending extracted data + document pages to AI for forensic audit...</div>';
-
-  try {
-    const data = await api(`${API.deals}/${currentDealId}/verify`, 'POST');
-    const v = data.verification || {};
-    const summary = v.summary || {};
-    const corrections = data.corrections_applied || [];
-    const audits = v.audit_results || [];
-    const missing = v.missing_data || [];
-    const calcChecks = v.calculation_checks || [];
-
-    let html = '';
-
-    // Summary bar
-    html += `<div class="dd-summary-bar" style="margin-bottom:12px;">
-      <span class="dd-summary-item" style="background:var(--green-dim);color:var(--green);">✅ ${summary.confirmed || 0} Confirmed</span>
-      <span class="dd-summary-item" style="background:var(--red-dim);color:var(--red);">❌ ${summary.wrong || 0} Wrong</span>
-      <span class="dd-summary-item" style="background:#3a3000;color:#ffb700;">⚠️ ${summary.unverifiable || 0} Unverifiable</span>
-      <span class="dd-summary-item" style="background:var(--green-dim);color:var(--green);">🧮 ${summary.calculated_correct || 0} Calcs OK</span>
-      ${summary.calculated_wrong ? `<span class="dd-summary-item" style="background:var(--red-dim);color:var(--red);">🧮 ${summary.calculated_wrong} Calcs Wrong</span>` : ''}
-      ${summary.missing_found ? `<span class="dd-summary-item" style="background:#002a3a;color:#00b4d8;">📋 ${summary.missing_found} Missing Found</span>` : ''}
-      <span class="dd-summary-item" style="background:var(--surface-2);color:var(--text);">🎯 Confidence: ${summary.confidence_score || '?'}%</span>
-    </div>`;
-
-    // Corrections applied
-    if (corrections.length > 0) {
-      html += '<div class="dd-category-group"><div class="dd-category-title">🔧 Auto-Corrections Applied</div>';
-      corrections.forEach(c => {
-        html += `<div class="dd-flag-item dd-flag-yellow"><span class="dd-flag-icon">🔧</span><span class="dd-flag-msg">${esc(c)}</span></div>`;
-      });
-      html += '</div>';
-    }
-
-    // Wrong values
-    const wrongItems = audits.filter(a => a.status === 'wrong');
-    if (wrongItems.length > 0) {
-      html += '<div class="dd-category-group"><div class="dd-category-title">❌ Incorrect Values (Auto-Corrected)</div>';
-      wrongItems.forEach(a => {
-        html += `<div class="dd-flag-item dd-flag-red">
-          <span class="dd-flag-icon">❌</span>
-          <span class="dd-flag-msg"><strong>${a.section}.${a.field}</strong>: Was ${JSON.stringify(a.extracted_value)} → Now ${JSON.stringify(a.correct_value)}<br><em>${esc(a.source || '')}</em></span>
-        </div>`;
-      });
-      html += '</div>';
-    }
-
-    // Missing data found
-    if (missing.length > 0) {
-      html += '<div class="dd-category-group"><div class="dd-category-title">📋 Missing Data Found in Documents</div>';
-      missing.forEach(m => {
-        html += `<div class="dd-flag-item" style="border-left:3px solid #00b4d8;">
-          <span class="dd-flag-icon">📋</span>
-          <span class="dd-flag-msg"><strong>${m.section}.${m.field}</strong>: ${JSON.stringify(m.found_value)}<br><em>${esc(m.source || '')}</em></span>
-        </div>`;
-      });
-      html += '</div>';
-    }
-
-    // Calculation checks
-    if (calcChecks.length > 0) {
-      html += '<div class="dd-category-group"><div class="dd-category-title">🧮 Calculation Verification</div>';
-      calcChecks.forEach(c => {
-        const icon = c.status === 'correct' ? '✅' : '❌';
-        const cls = c.status === 'correct' ? 'dd-flag-green' : 'dd-flag-red';
-        html += `<div class="dd-flag-item ${cls}">
-          <span class="dd-flag-icon">${icon}</span>
-          <span class="dd-flag-msg"><strong>${c.calculation}</strong>: ${c.formula} = ${c.inputs} → ${c.result} ${c.status === 'correct' ? '✓' : '≠ ' + c.extracted_value}</span>
-        </div>`;
-      });
-      html += '</div>';
-    }
-
-    // Confirmed fields (collapsed)
-    const confirmedItems = audits.filter(a => a.status === 'confirmed');
-    if (confirmedItems.length > 0) {
-      html += `<details style="margin-top:8px;"><summary style="cursor:pointer;color:var(--text-muted);font-size:12px;">✅ ${confirmedItems.length} Confirmed Fields (click to expand)</summary>
-        <div class="dd-category-group" style="margin-top:4px;">`;
-      confirmedItems.forEach(a => {
-        html += `<div class="dd-flag-item dd-flag-green" style="padding:4px 8px;font-size:12px;">
-          <span class="dd-flag-icon">✅</span>
-          <span class="dd-flag-msg">${a.section}.${a.field}: ${JSON.stringify(a.extracted_value)}</span>
-        </div>`;
-      });
-      html += '</div></details>';
-    }
-
-    // Math checks
-    const mathChecks = data.math_checks || [];
-    const mathSummary = data.math_summary || {};
-    if (mathChecks.length > 0) {
-      html += `<div class="dd-category-group" style="margin-top:16px;">
-        <div class="dd-category-title">🧮 Independent Math Verification (Zero AI — Pure Arithmetic)</div>
-        <div class="dd-summary-bar" style="margin-bottom:8px;">
-          <span class="dd-summary-item" style="background:var(--green-dim);color:var(--green);">✅ ${mathSummary.pass || 0} Pass</span>
-          <span class="dd-summary-item" style="background:var(--red-dim);color:var(--red);">❌ ${mathSummary.fail || 0} Fail</span>
-          <span class="dd-summary-item" style="background:#3a3000;color:#ffb700;">⚠️ ${mathSummary.warn || 0} Warn</span>
-          <span class="dd-summary-item" style="background:var(--surface-2);color:var(--text-muted);">ℹ️ ${mathSummary.info || 0} Info</span>
-        </div>`;
-      
-      // Show fails first, then warns, then passes
-      const statusOrder = {fail: 0, warn: 1, pass: 2, info: 3};
-      const sorted = [...mathChecks].sort((a, b) => (statusOrder[a.status] || 9) - (statusOrder[b.status] || 9));
-      
-      sorted.forEach(c => {
-        const icon = c.status === 'pass' ? '✅' : c.status === 'fail' ? '❌' : c.status === 'warn' ? '⚠️' : 'ℹ️';
-        const cls = c.status === 'pass' ? 'dd-flag-green' : c.status === 'fail' ? 'dd-flag-red' : c.status === 'warn' ? 'dd-flag-yellow' : '';
-        html += `<div class="dd-flag-item ${cls}" style="padding:6px 10px;">
-          <span class="dd-flag-icon">${icon}</span>
-          <span class="dd-flag-msg">
-            <strong>${esc(c.check)}</strong><br>
-            <span style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-muted);">${esc(c.formula)}</span><br>
-            <span style="font-size:12px;">Expected: <strong>${esc(String(c.expected))}</strong> | Actual: <strong>${esc(String(c.actual))}</strong> | ${esc(c.difference)}</span>
-          </span>
-        </div>`;
-      });
-      html += '</div>';
-    }
-
-    if (resultsDiv) resultsDiv.innerHTML = html;
-    toast(`Verification complete: ${summary.confirmed || 0} confirmed, ${summary.wrong || 0} corrected, confidence ${summary.confidence_score || '?'}%`, 'info');
-
-    // Refresh the deal to show corrected data
-    if (corrections.length > 0) {
-      setTimeout(() => openDeal(currentDealId), 1000);
-    }
-  } catch (e) {
-    console.error(e);
-    toast('Verification failed: ' + (e.message || e), 'error');
-    if (resultsDiv) resultsDiv.innerHTML = `<div style="color:var(--red);padding:8px;">Verification failed: ${esc(e.message || String(e))}</div>`;
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '🔍 Verify Against Source'; }
-  }
-}
-
 function renderDocumentsTab(deal) {
   const docs = deal.documents || [];
 
   document.getElementById('tab-documents').innerHTML = `
     <div class="flex gap-2 mb-3">
-      <button class="btn btn-primary btn-sm" onclick="extractMetrics()" id="btn-extract">🤖 Extract Metrics</button>
+      <a class="btn btn-primary btn-sm" href="/deals/${currentDealId}?tab=documents#codex-review">Review in Documents</a>
       <button class="btn btn-secondary btn-sm" onclick="scoreDeal()" id="btn-score">📊 Score Deal</button>
     </div>
 
@@ -1535,50 +1394,19 @@ async function uploadMultipleFiles(files) {
 
   showAnalysisOverlay(`Uploading ${files.length} document${files.length > 1 ? 's' : ''}...`, 'Preparing files...', 5);
   try {
-    const extractionStats = { pages: 0, ocr: 0, tables: 0, images: 0 };
     for (let i = 0; i < files.length; i++) {
       showAnalysisOverlay(`Uploading ${i + 1} of ${files.length}...`, files[i].name, 5 + (i / files.length) * 15);
       const formData = new FormData();
       formData.append('file', files[i]);
       formData.append('doc_type', docType);
-      const result = await fetch(`${API.deals}/${currentDealId}/documents/upload`, {
+      const response = await fetch(`${API.deals}/${currentDealId}/documents/upload`, {
         method: 'POST',
         body: formData,
-      }).then(r => {
-        if (!r.ok) throw new Error(`Upload failed: ${files[i].name}`);
-        return r.json();
       });
-      extractionStats.pages += result.page_count || 0;
-      extractionStats.ocr += result.extraction?.ocr_pages || 0;
-      extractionStats.tables += result.extraction?.tables || 0;
-      extractionStats.images += result.extraction?.images || 0;
+      if (!response.ok) throw new Error(`Upload failed: ${files[i].name}`);
     }
 
-    // Summarize extraction for the user
-    const parts = [`${extractionStats.pages} pages`];
-    if (extractionStats.ocr) parts.push(`${extractionStats.ocr} OCR'd`);
-    if (extractionStats.tables) parts.push(`${extractionStats.tables} tables`);
-    if (extractionStats.images) parts.push(`${extractionStats.images} images`);
-    toast('Extracted: ' + parts.join(' · '), 'info');
-
-    // Auto-run full pipeline: Extract → Verify → Score
-    try {
-      showAnalysisOverlay('Step 1/3: Extracting metrics...', 'AI is reading all pages and extracting financial data. This takes 30-60 seconds.', 25);
-      await api(`${API.deals}/${currentDealId}/extract`, { method: 'POST' });
-
-      showAnalysisOverlay('Step 2/3: Verifying data...', 'AI is double-checking extracted values against source documents.', 60);
-      await api(`${API.deals}/${currentDealId}/verify`, 'POST');
-
-      showAnalysisOverlay('Step 3/3: Scoring deal...', 'Calculating risk scores and investment grade.', 85);
-      await api(`${API.deals}/${currentDealId}/score`, { method: 'POST' });
-
-      showAnalysisOverlay('Analysis complete ✓', 'Loading results...', 100);
-      await new Promise(r => setTimeout(r, 500));
-      toast('Analysis complete ✓', 'success');
-    } catch (e) {
-      console.error('Auto-analysis error:', e);
-      toast('Upload done. Auto-analysis had an issue — try Extract manually.', 'warn');
-    }
+    toast('Documents saved. Open Review in Documents to check the sources.', 'success');
     hideAnalysisOverlay();
     openDeal(currentDealId);
   } catch (e) {
@@ -1615,46 +1443,7 @@ async function viewDocText(docId) {
   } catch (e) { console.error(e); }
 }
 
-// ===== AI Actions =====
-async function extractMetrics() {
-  if (!currentDealId) return;
-  const btn = document.getElementById('btn-extract');
-  btn.disabled = true;
-  showAnalysisOverlay('Step 1/3: Extracting metrics...', 'AI is reading all pages and extracting financial data. This takes 30-60 seconds.', 25);
-  try {
-    await api(`${API.deals}/${currentDealId}/extract`, { method: 'POST' });
-
-    // Step 2: Auto-verify
-    showAnalysisOverlay('Step 2/3: Verifying data...', 'AI is double-checking extracted values against source documents.', 60);
-    const vResult = await api(`${API.deals}/${currentDealId}/verify`, 'POST');
-    const corrections = vResult.corrections_applied || [];
-    const conf = vResult.verification?.summary?.confidence_score || '?';
-
-    if (corrections.length > 0) {
-      toast(`Verified (${conf}% confidence). ${corrections.length} corrections applied.`, 'success');
-    } else {
-      toast(`Verified (${conf}% confidence). All values confirmed.`, 'success');
-    }
-
-    // Step 3: Auto-score
-    showAnalysisOverlay('Step 3/3: Scoring deal...', 'Calculating risk scores and investment grade.', 85);
-    await api(`${API.deals}/${currentDealId}/score`, { method: 'POST' });
-
-    showAnalysisOverlay('Analysis complete ✓', 'Loading results...', 100);
-    await new Promise(r => setTimeout(r, 500));
-    hideAnalysisOverlay();
-    openDeal(currentDealId);
-  } catch (e) {
-    hideAnalysisOverlay();
-    console.error(e);
-    toast('Extraction failed: ' + (e.message || e), 'error');
-    openDeal(currentDealId);
-  } finally {
-    btn.disabled = false;
-    btn.innerHTML = '🤖 Extract Metrics';
-  }
-}
-
+// ===== Deal scoring =====
 async function scoreDeal() {
   if (!currentDealId) return;
   const btn = document.getElementById('btn-score');

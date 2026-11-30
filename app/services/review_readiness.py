@@ -1,9 +1,11 @@
 """Check the published analysis with the same evidence used by each deal view."""
 
 import math
+import re
 
 from app.services.financial_presentation import RETURN_LABELS, accepted_return_fact
 from app.services.review_coverage import ACCEPTED_STATES
+from app.services.source_evidence import normalized_text
 
 
 TOTAL = "deal_structure.total_project_cost"
@@ -24,6 +26,13 @@ DETAILED_COSTS = (
 RETURN_CONTEXT = (
     ("scenario", "scenario"), ("investor_class", "investor class"),
     ("basis", "calculation basis"), ("period", "return period"),
+)
+NON_FUNDING_KINDS = {"peak_balance", "modeled_payoff"}
+NON_FUNDING_PHASES = {"permanent", "bridge", "refi", "refinance", "refinancing", "payoff"}
+NON_FUNDING_BASIS = re.compile(
+    r"\b(?:pay\s*off|peak|refi(?:nanc(?:e[ds]?|ing))?|"
+    r"(?:loan|debt|principal|outstanding|remaining|ending|closing)\s+balance|"
+    r"(?:principal|debt|balance)\s+outstanding|permanent financing|bridge loan)\b"
 )
 
 
@@ -61,23 +70,58 @@ def _reconcile(facts, key, label, component_paths, total_path, difference_messag
     return _result(key, label, "checked", "The accepted amounts reconcile within one currency unit.", paths)
 
 
+def _financing_citation(evidence):
+    doc_id, content_hash = evidence.get("document_id"), evidence.get("content_hash")
+    if not doc_id or not content_hash:
+        return None
+    if evidence.get("sheet") and evidence.get("cell"):
+        return doc_id, content_hash, normalized_text(evidence["sheet"]), normalized_text(evidence["cell"])
+    if evidence.get("page"):
+        if all(evidence.get(key) for key in ("table_index", "table_row", "table_column")):
+            return doc_id, content_hash, evidence["page"], evidence["table_index"], evidence["table_row"], evidence["table_column"]
+        if quote := normalized_text(evidence.get("excerpt")):
+            return doc_id, content_hash, evidence["page"], quote
+    return None
+
+
+def _non_funding_balance(fact, financing, *, selected_kind=None):
+    identity = fact.get("identity") or {}
+    if selected_kind in NON_FUNDING_KINDS or normalized_text(identity.get("debt_phase")) in NON_FUNDING_PHASES:
+        return True
+    for dimension in ("basis", "period"):
+        context = normalized_text(identity.get(dimension)).replace("_", " ").replace("-", " ")
+        if NON_FUNDING_BASIS.search(context):
+            return True
+
+    citations = {_financing_citation(item) for item in fact.get("evidence", [])} - {None}
+    if not citations:
+        return False
+    return any(
+        measure.get("kind") in NON_FUNDING_KINDS and measure.get("state") == "checked"
+        and measure.get("amount") == fact.get("value")
+        and any(_financing_citation(item) in citations for item in measure.get("evidence", []))
+        for measure in financing.get("measures", [])
+    )
+
+
 def _funding_check(facts, financing):
     label = "Funding"
-    debt = (facts.get(DEBT) or {}).get("identity") or {}
-    different_balance = (debt.get("debt_phase") in {"permanent", "bridge"}
-                         or financing.get("debt_amount_kind") in {"peak_balance", "modeled_payoff"})
-    debt_path = DEBT
-    if (different_balance or _accepted_number(facts, DEBT) is None) and _accepted_number(facts, CONSTRUCTION_LOAN) is not None:
-        debt_path = CONSTRUCTION_LOAN
-    elif different_balance:
+    candidates = [path for path in (DEBT, CONSTRUCTION_LOAN) if _accepted_number(facts, path) is not None]
+    excluded = [
+        path for path in candidates
+        if _non_funding_balance(facts[path], financing,
+                                selected_kind=financing.get("debt_amount_kind") if path == DEBT else None)
+    ]
+    debt_path = next((path for path in candidates if path not in excluded), None)
+    if debt_path is None and excluded:
         draw_checked = any(measure.get("kind") == "draw" and measure.get("state") == "checked"
                            for measure in financing.get("measures", []))
         detail = ("Use the reviewed construction draw with costs on the same basis."
                   if draw_checked else "The saved debt measures a different phase or balance. Find funding and costs on the same basis.")
         return _result("funding", label, "incomplete",
-                       detail, (DEBT,))
+                       detail, excluded)
     cost = TOTAL if _accepted_number(facts, TOTAL) is not None else BUDGET_TOTAL
-    return _reconcile(facts, "funding", label, (debt_path, EQUITY), cost,
+    return _reconcile(facts, "funding", label, (debt_path or DEBT, EQUITY), cost,
                       "Debt plus equity differs from project cost by {difference:,.0f}. Check for another funding source or use.")
 
 

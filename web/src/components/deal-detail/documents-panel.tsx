@@ -81,7 +81,7 @@ export function DocumentsPanel({
   revision?: number;
 }) {
   const router = useRouter();
-  const { review, reviewMessage, creditReview, codexFirst } = useCapabilities();
+  const { review, reviewMessage, creditReview } = useCapabilities();
   const { isAnalyst } = useCurrentUser();
   const [reviewRefresh, refreshReview] = React.useReducer((count: number) => count + 1, 0);
   const primaryDocuments = documents.filter(doc => doc.included_in_review !== false);
@@ -191,7 +191,7 @@ export function DocumentsPanel({
   }
 
   async function startDocumentReview() {
-    if (reviewPending) return;
+    if (reviewPending || review !== "configured" || sourceStatus !== "ready") return;
     setReviewPending(true);
 
     try {
@@ -203,13 +203,13 @@ export function DocumentsPanel({
       });
       if (!res.ok) throw new Error(await responseErrorMessage(res));
       refreshReview();
-      toast.success("Document review queued", {
-        description: "Review continues automatically, including if you close this page.",
+      toast.success("OpenAI review queued", {
+        description: "The cited draft will be available here for approval when it finishes.",
       });
       router.refresh();
     } catch (e) {
       toast.error("Document review did not start", {
-        description: (e as Error)?.message || "Use Review documents again.",
+        description: (e as Error)?.message || "Try Review with API credits again.",
       });
     } finally {
       setReviewPending(false);
@@ -360,9 +360,6 @@ export function DocumentsPanel({
                 : `${documents.length} file${documents.length === 1 ? "" : "s"} on this deal.`}
             </p>
           </div>
-          {isAnalyst && !codexFirst && <Button size="sm" variant="secondary" disabled={!documents.length || reviewPending || review !== "configured"} onClick={startDocumentReview}>
-            {reviewPending ? "Queuing…" : "Review documents"}
-          </Button>}
         </div>
 
         {isAnalyst && documents.length > 0 && (

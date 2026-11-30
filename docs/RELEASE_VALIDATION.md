@@ -12,19 +12,18 @@ and the Excel comparison with the four saved deals.
 Codex is the primary review workflow. Production paid fallback qualification
 requires representative PDF-only and PDF-plus-workbook runs using authorized
 credits, independently checked evidence, measured costs, and retry checks.
-The paid review pause leaves document reading and evidence lookup available.
+The default Codex workflow includes local document reading and evidence lookup.
 
 1. Push the candidate to `codex/deal-analyzer-release-check`, a branch that is
    separate from the branch connected to Railway. Wait for the **Release gate**
    on the exact commit. It depends on the backend, frontend build, and both
-   browser modes. Fast-forward the Railway branch to that tested commit and
-   inspect any staged changes before deployment. Verify the deployed SHA for
-   each service. A Railway source update can build the connected branch head
-   even when a commit was specified in the staged change.
+   browser modes. Stage the exact tested source commit and inspect the Railway
+   changes before deployment. Verify the active SHA for each service and record
+   the previous working deployment IDs for rollback.
 2. Reviewed dependency locks. Python targets Linux/Python 3.12. The Dependency
    candidate workflow produces a candidate lock for review, without changing
    the accepted lock or deploying anything. Run full regression tests for updates.
-   `.python-version` and Nixpacks now select Python 3.12 to match CI. Verify the
+   `.python-version` and Railpack select Python 3.12 to match CI. Verify the
    runtime selection in the approved staging build before production rollout.
    The frontend `.nvmrc` selects Node 22, matching its CI runtime.
 3. Confirm the most recent independent backup and retention schedule. Rehearse
@@ -41,10 +40,13 @@ The paid review pause leaves document reading and evidence lookup available.
    verification against the production records. It compares dashboard,
    Summary and Compare with their PDF and Excel output. Keep the source
    scope and data inside the service and clear the temporary replay selection.
-6. Check a signed-in analyst and read-only viewer on the deployed domain.
-   Railway uses `/api/healthz/ready` to gate deployment. The admin readiness
-   view checks database schema, storage and review queue health. Confirm the
-   uptime and backup alerts reach the designated recipient.
+6. Before deploying, run the private port check in [the deployment guide](../DEPLOY.md)
+   with the listener and origin ports observed for the target environment.
+   Set both Railway service probes to `/api/healthz/ready` so the web probe
+   reaches the API through Next.js. After deploying, open a saved deal as a
+   signed-in analyst through the Cloudflare hostname and check viewer access.
+   The admin readiness view checks schema, storage and the review queue. Verify
+   uptime and backup alert delivery separately.
 
 ## Portfolio definitions
 

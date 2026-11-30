@@ -517,7 +517,7 @@ async def market_research(deal_id: int, db: AsyncSession = Depends(get_db)):
         market_data = await fetch_market_data(city, state, deal.property_type)
     except Exception as e:
         msg = str(e)
-        status = 503 if ("ANTHROPIC_API_KEY" in msg or "BRAVE_API_KEY" in msg) else 500
+        status = 503 if "BRAVE_API_KEY" in msg else 500
         raise HTTPException(status_code=status, detail=f"Market research failed: {msg}")
 
     # Save to deal metrics

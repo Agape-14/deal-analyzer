@@ -24,7 +24,7 @@ const sourceStates = {
   no_documents: "Add the deal documents",
 };
 
-const checkStates = {
+export const readinessCheckLabels = {
   checked: "Checked",
   incomplete: "Needs evidence",
   attention: "Check figures or context",
@@ -48,7 +48,7 @@ export function ReadinessChecks({ analysis, dealId, exceptionsOnly = false }: {
           <li key={check.key} className="min-w-0 rounded-lg border border-border/70 p-3 text-xs">
             <div className="flex flex-wrap items-baseline justify-between gap-1">
               <span className="font-medium">{check.label}</span>
-              <span className={check.status === "attention" || check.status === "incomplete" ? "font-medium text-warning" : "text-muted-foreground"}>{checkStates[check.status]}</span>
+              <span className={check.status === "attention" || check.status === "incomplete" ? "font-medium text-warning" : "text-muted-foreground"}>{readinessCheckLabels[check.status]}</span>
             </div>
             <p className="mt-1 text-muted-foreground">{check.detail}</p>
             {check.status === "incomplete" && check.paths.length > 0 && (

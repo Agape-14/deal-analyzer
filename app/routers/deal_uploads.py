@@ -13,7 +13,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.database import async_session, get_db
-from app.config import openai_review_configured, paid_review_enabled
+from app.config import openai_review_configured
 from app.models import Deal, DealDocument, ReviewJob
 from app.rate_limit import limit
 from app.services.pdf_extractor import extract_pdf
@@ -39,22 +39,13 @@ PDF_PREVIEW_SLOTS = asyncio.Semaphore(2)
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 ALLOWED_EXTS = {".pdf", ".xlsx", ".xlsm", ".xls", ".csv"}
 SPREADSHEET_EXTS = {".xlsx", ".xlsm", ".xls", ".csv"}
-_auto_review_uploads = os.getenv("DEAL_REVIEW_AUTO_AFTER_UPLOAD", "").strip().lower()
-AUTO_REVIEW_AFTER_UPLOAD = (
-    paid_review_enabled() and _auto_review_uploads not in {"0", "false", "no"}
-    or openai_review_configured() and _auto_review_uploads in {"1", "true", "yes"}
-)
 
 
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, str(default)))
-    except (TypeError, ValueError):
-        log.warning("invalid integer env var %s; using %s", name, default)
-        return default
+def auto_review_after_upload_enabled() -> bool:
+    auto_review = os.getenv("DEAL_REVIEW_AUTO_AFTER_UPLOAD", "").strip().lower()
+    return openai_review_configured() and auto_review in {"1", "true", "yes"}
 
 
-AUTO_REVIEW_DELAY_SECONDS = _env_int("DEAL_REVIEW_AUTO_DELAY_SECONDS", 20)
 MEDIA_TYPES = {
     ".pdf": "application/pdf",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -223,6 +214,7 @@ async def upload_document(
         )
 
         stage = "saving document record"
+        auto_review = auto_review_after_upload_enabled()
         doc, duplicate = await _create_document_record_with_retry(
             db,
             {
@@ -241,6 +233,7 @@ async def upload_document(
                 },
             },
             stage,
+            auto_review=auto_review,
         )
         if duplicate:
             _remove_partial_file(file_path)
@@ -259,7 +252,7 @@ async def upload_document(
             href=f"/deals/{deal_id}?tab=documents",
             payload={"deal_id": deal_id, "doc_id": doc.id, "queued": True},
         )
-        if not AUTO_REVIEW_AFTER_UPLOAD:
+        if not auto_review:
             background_tasks.add_task(_extract_document_background, doc.id, file_path, ext)
 
         return {
@@ -580,6 +573,8 @@ async def _create_document_record_with_retry(
     db: AsyncSession,
     values: dict[str, object],
     stage: str,
+    *,
+    auto_review: bool,
 ) -> tuple[DealDocument, bool]:
     for attempt in range(3):
         try:
@@ -598,12 +593,9 @@ async def _create_document_record_with_retry(
                 return existing, True
             doc = DealDocument(**values)
             db.add(doc)
-            if AUTO_REVIEW_AFTER_UPLOAD:
+            if auto_review:
                 from app.services.review_jobs import enqueue_review
-                if openai_review_configured():
-                    await enqueue_review(db, doc.deal_id, mode="openai", auto_correct=False)
-                else:
-                    await enqueue_review(db, doc.deal_id)
+                await enqueue_review(db, doc.deal_id, mode="openai", auto_correct=False)
             await db.commit()
             await db.refresh(doc)
             return doc, False
@@ -707,7 +699,7 @@ async def _persist_extraction(
             await asyncio.sleep(0.5 * (attempt + 1))
 
 
-async def _extract_document_background(doc_id: int, file_path: str, ext: str, *, handoff=True) -> None:
+async def _extract_document_background(doc_id: int, file_path: str, ext: str) -> None:
     async with async_session() as db:
         result = await db.execute(select(DealDocument).where(DealDocument.id == doc_id))
         doc = result.scalar_one_or_none()
@@ -751,34 +743,7 @@ async def _extract_document_background(doc_id: int, file_path: str, ext: str, *,
                     href=f"/deals/{doc.deal_id}?tab=documents",
                     payload={"deal_id": doc.deal_id, "doc_id": doc.id, "error": quality.get("error")},
                 )
-            else:
-                # Progress is visible on the document. Notify once for upload,
-                # then for a completed review or failure, not every sub-step.
-                if AUTO_REVIEW_AFTER_UPLOAD and handoff:
-                    asyncio.create_task(_auto_review_after_upload(doc.deal_id, doc.id))
         except Exception as exc:
             await db.rollback()
             log.exception("Background extraction failed for doc_id=%s", doc_id)
             await _mark_extraction_failed(db, doc_id, ext, exc)
-            if AUTO_REVIEW_AFTER_UPLOAD and handoff:
-                try:
-                    asyncio.create_task(_auto_review_after_upload(doc.deal_id, doc.id))
-                except Exception:
-                    log.exception("Could not schedule auto document review after extraction failure")
-
-
-def _document_extraction_pending(doc: DealDocument) -> bool:
-    quality = doc.extraction_quality or {}
-    status = str(quality.get("status") or "").lower() if isinstance(quality, dict) else ""
-    return status in {"queued", "extracting"}
-
-
-async def _auto_review_after_upload(deal_id: int, source_doc_id: int) -> None:
-    """Persist the handoff; queue coalescing replaces an in-memory debounce."""
-    from app.services.review_jobs import enqueue_review
-    async with async_session() as db:
-        if openai_review_configured():
-            await enqueue_review(db, deal_id, mode="openai", auto_correct=False)
-        else:
-            await enqueue_review(db, deal_id)
-        await db.commit()

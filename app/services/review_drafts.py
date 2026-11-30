@@ -14,7 +14,7 @@ from app.services.analysis_store import document_manifest
 from app.services.data_integrity import is_path_locked, now_iso
 from app.services.document_context import documents_fingerprint
 from app.services.document_versions import document_payloads, review_documents
-from app.services.source_evidence import fresh_audit_evidence, normalized_text, numeric_quote_error
+from app.services.source_evidence import fact_scope_error, fresh_audit_evidence, normalized_text, numeric_quote_error
 from app.services.review_coverage import GROUP_LABELS, GROUP_REVIEWS_KEY, source_reading
 from app.services.review_findings import SourceFinding, finding_rows, findings_output_schema
 from app.services.review_pdf_tables import table_fact_evidence, table_locators, table_number_warning
@@ -367,7 +367,7 @@ def _row_issue(fact, unit, citation, source_issue, context, metrics, current, *,
             if grouped_integer and value == int(token.replace(",", "").replace(".", "")):
                 citation["source_value_note"] = OCR_GROUPED_COST_NOTE
                 return ""
-    return error
+    return error or fact_scope_error(path, dimensions, citation)
 
 
 def draft_record(result, provider, usage=None):

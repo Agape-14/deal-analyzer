@@ -24,7 +24,6 @@ and Cloudflare Access protects the application hostname.
      launching `start.py`. Match the API `PORT` to the port in `FASTAPI_URL`.
      This deployment uses `8080` in production and `8000` in staging.
    - Variables to set:
-     - `PAID_REVIEW_ENABLED=0` — keep the legacy Anthropic review paused.
      - `DEAL_REVIEW_PROVIDER=codex` — start with **Review with Codex** in Documents. Select **GPT-6 Astra** with **Extra High** reasoning in Codex when available. The user imports the cited result and approves the proposed values.
      - For optional API reviews, set `DEAL_REVIEW_PROVIDER=openai` and `OPENAI_API_KEY` on the API service. Use a project key from the organization linked to the included credits. Codex remains the first option, and **Review options** contains the manual API action.
      - `DEAL_REVIEW_MAX_USD=10` — adjustable per-request budget for GPT-6 Astra at Extra High reasoning. Set a positive whole dollar amount. The app counts input tokens first and accounts for long-context rates. The default is $10, with no silent truncation or lower-model fallback.
@@ -42,14 +41,7 @@ and Cloudflare Access protects the application hostname.
          Signs the session cookie. Must be 16+ chars. A restart with a
          different secret logs everyone out.
        - `AUTH_DISABLED=1` — set ONLY for local dev to turn auth off.
-     - **(optional)** Model overrides — defaults are optimized for accuracy.
-       Only set these if you want to tune cost / latency:
-       - `MODEL_EXTRACT` (default `claude-opus-4-6`) — metric extraction
-       - `MODEL_VERIFY` (default `claude-opus-4-6`) — forensic verification
-       - `MODEL_MARKET` (default `claude-sonnet-4-6`) — market research synthesis
-       - `MODEL_CHAT` (default `claude-sonnet-4-6`) — analyst chat panel
-       - For a cheap / fast chat, set `MODEL_CHAT=claude-haiku-4-5-20251001`.
-       `GET /api/healthz` returns the live assignment so you can confirm.
+     - Check `GET /api/healthz` while signed in to confirm the review provider and model.
    - Volumes: attach a Railway Volume at mount path **`/data`** so the
      SQLite file survives redeploys. (When you later move to Postgres,
      set `DATABASE_URL` and the volume becomes unused.)
@@ -61,7 +53,8 @@ and Cloudflare Access protects the application hostname.
      on a dual-stack listener. Match the web `PORT` and any custom start
      command to the tunnel's private origin port. This deployment uses
      `8080` in production and `3000` in staging.
-   - Set the health check to `/login` with a 60-second timeout.
+   - Set the health check to `/api/healthz/ready` with a 60-second timeout.
+     This checks the API through the Next.js proxy.
    - Variables to set:
      - `FASTAPI_URL=http://${{api.RAILWAY_PRIVATE_DOMAIN}}:8080` in production.
        Use Railway's reference variable for the actual API service name and
@@ -72,9 +65,19 @@ and Cloudflare Access protects the application hostname.
 - Route the application hostname through Cloudflare Access and the
   Cloudflare Tunnel to the web service's private address and port. Keep
   API and web free of public Railway domains and TCP proxies.
-- Before a deploy, verify the tunnel's origin port and the web service's
-  API target against the listeners. After deploy, sign in through the
-  public hostname and open a saved deal to verify both proxy hops.
+- Before a deploy, read the proposed API and web listener ports, the target
+  port from the web service's build-time `FASTAPI_URL`, and the Cloudflare
+  Tunnel route's origin port. Confirm that the two private hostnames point
+  to the intended services. Enter only the port numbers in the check below.
+  Include `--web-start-port` when the start command pins a port.
+
+  ```shell
+  node scripts/check-private-ports.cjs --api-port 8080 --api-target-port 8080 --web-port 8080 --tunnel-origin-port 8080 --web-start-port 8080
+  ```
+
+- After deploy, sign in through the public hostname and open a saved deal to
+  verify both proxy hops. The Railway probes reach the private services
+  directly, so verify the Cloudflare route separately.
 
 ## Production DB recommendation
 
