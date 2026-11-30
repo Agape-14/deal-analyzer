@@ -19,6 +19,10 @@ MAX_OUTPUT_TOKENS = 128_000
 TOKEN_COUNT_BUFFER = 512
 
 
+class OpenAIReviewBlocked(ReviewError):
+    """An API project issue that needs an explicit retry."""
+
+
 def token_rates(input_tokens):
     # GPT-6 Astra standard rates in microdollars per token. The long-context
     # tier prices the entire request, including reasoning and visible output.
@@ -53,9 +57,9 @@ async def _request(client, endpoint, payload):
     except httpx.RequestError:
         raise ReviewError("OpenAI did not respond. Retry from Documents if you want to start a new review.") from None
     if response.status_code in {401, 403}:
-        raise ReviewError("OpenAI review needs a valid project key with Responses API access.")
+        raise OpenAIReviewBlocked("OpenAI review needs a valid project key with Responses API access.")
     if response.status_code in {402, 429}:
-        raise ReviewError("OpenAI credits or rate limits blocked the review. Check the linked API project before retrying.")
+        raise OpenAIReviewBlocked("OpenAI credits or rate limits blocked the review. Check the linked API project before retrying.")
     if not response.is_success:
         raise ReviewError("OpenAI could not process this review. The saved analysis is preserved.")
     try:

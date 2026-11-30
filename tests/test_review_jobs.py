@@ -109,12 +109,14 @@ async def test_provider_failures_stop_after_three_attempts_and_notify_once(clien
 async def test_credit_failure_pauses_once_until_explicit_retry(client, monkeypatch):
     from app.database import async_session
     from app.models import ReviewJob, Notification
+    from app.services.openai_review import OpenAIReviewBlocked
     from unittest.mock import AsyncMock
     import app.services.review_jobs as jobs
     monkeypatch.setenv("DEAL_REVIEW_PROVIDER", "openai")
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-credit-key")
     deal_id = await setup_job(client, mode="openai")
-    execute = AsyncMock(side_effect=RuntimeError("credit balance is too low"))
+    blocked = "OpenAI credits or rate limits blocked the review. Check the linked API project before retrying."
+    execute = AsyncMock(side_effect=OpenAIReviewBlocked(blocked))
     monkeypatch.setattr(jobs, "execute_job", execute)
     assert await jobs.process_one_job()
     await make_due(deal_id)
@@ -122,7 +124,7 @@ async def test_credit_failure_pauses_once_until_explicit_retry(client, monkeypat
     execute.assert_awaited_once()
     async with async_session() as db:
         row = await db.get(ReviewJob, deal_id)
-        assert row.status == "paused" and "credits" in row.error
+        assert row.status == "paused" and row.error == blocked
         assert len((await db.execute(select(Notification))).scalars().all()) == 1
         await jobs.enqueue_review(db, deal_id, mode="openai")
         await db.commit()
@@ -243,4 +245,10 @@ async def test_read_queue_feeds_real_cited_review_and_scores(client):
     assert actual["scores"]["analysis_input_hash"] == actual["analysis"]["input_hash"]
     async with async_session() as db:
         assert (await db.get(ReviewJob, deal_id)).status == "complete"
-        assert len((await db.execute(select(Notification))).scalars().all()) == 1
+        notices = (await db.execute(select(Notification))).scalars().all()
+        uploaded = [notice for notice in notices if notice.kind == "info" and notice.payload.get("doc_id") == doc_id]
+        completed = [notice for notice in notices if notice.payload.get("deal_id") == deal_id
+                     and notice.payload.get("job_status") == "complete"]
+        assert len(notices) == 2 and len(uploaded) == 1 and len(completed) == 1
+        assert completed[0].title.startswith("Document reading finished")
+        assert completed[0].kind in {"success", "warning"}

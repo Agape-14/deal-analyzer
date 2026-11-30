@@ -148,8 +148,12 @@ async def execute_job(job):
 
 
 def nonretryable_reason(error):
+    from app.services.openai_review import OpenAIReviewBlocked
+
     if isinstance(error, LegacyReviewRetired):
         return LEGACY_REVIEW_RETIRED_MESSAGE
+    if isinstance(error, OpenAIReviewBlocked):
+        return str(error)
     message = str(error).lower()
     if any(term in message for term in ("credit balance", "insufficient credit", "billing", "payment required")):
         return "Provider credits are unavailable. Add credits, then retry from Documents."
