@@ -1,5 +1,6 @@
 """Read-only replay of every active deal in a private snapshot; no provider calls."""
 import argparse
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -28,7 +29,7 @@ def replay(snapshot):
         if not path.is_relative_to(root) or sha256(path) != document["sha256"]:
             raise ValueError("A copied original failed its integrity check.")
     reports = []
-    with sqlite3.connect((root / "deal_analyzer.db").as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect((root / "deal_analyzer.db").as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         for row in db.execute("SELECT * FROM deals ORDER BY id"):
