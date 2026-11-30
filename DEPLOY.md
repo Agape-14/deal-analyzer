@@ -21,7 +21,8 @@ and Cloudflare Access protects the application hostname.
      Tesseract and Poppler in the runtime image.
    - Set the health check to `/api/healthz/ready` with a 60-second timeout.
      The start command in `railpack.json` applies Alembic migrations before
-     launching `start.py`. Set `PORT=8000` to match the private web target.
+     launching `start.py`. Match the API `PORT` to the port in `FASTAPI_URL`.
+     This deployment uses `8080` in production and `8000` in staging.
    - Variables to set:
      - `PAID_REVIEW_ENABLED=0` — keep the legacy Anthropic review paused.
      - `DEAL_REVIEW_PROVIDER=codex` — start with **Review with Codex** in Documents. Select **GPT-6 Astra** with **Extra High** reasoning in Codex when available. The user imports the cited result and approves the proposed values.
@@ -57,19 +58,23 @@ and Cloudflare Access protects the application hostname.
    - Root directory: **`web`** (this is the critical bit).
    - Select the Railpack builder and clear any legacy Config File path.
      `web/railpack.json` selects Node 22 and starts the built Next.js app
-     on a dual-stack listener. Set `PORT=3000` to match the tunnel target.
+     on a dual-stack listener. Match the web `PORT` and any custom start
+     command to the tunnel's private origin port. This deployment uses
+     `8080` in production and `3000` in staging.
    - Set the health check to `/login` with a 60-second timeout.
    - Variables to set:
-     - `FASTAPI_URL=http://${{api.RAILWAY_PRIVATE_DOMAIN}}:8000`
-       (This uses Railway's reference-variable syntax — replace `api` with
-       whatever you named your API service. The web server fetches the API
-       over the private network, never the public internet.)
+     - `FASTAPI_URL=http://${{api.RAILWAY_PRIVATE_DOMAIN}}:8080` in production.
+       Use Railway's reference variable for the actual API service name and
+       the port on which it listens. Next.js uses this URL at build time.
 
 ## Domain
 
 - Route the application hostname through Cloudflare Access and the
-  Cloudflare Tunnel to the web service's Railway private address on port
-  3000. Keep API and web free of public Railway domains and TCP proxies.
+  Cloudflare Tunnel to the web service's private address and port. Keep
+  API and web free of public Railway domains and TCP proxies.
+- Before a deploy, verify the tunnel's origin port and the web service's
+  API target against the listeners. After deploy, sign in through the
+  public hostname and open a saved deal to verify both proxy hops.
 
 ## Production DB recommendation
 
