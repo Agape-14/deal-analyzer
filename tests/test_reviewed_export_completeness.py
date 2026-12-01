@@ -1,5 +1,6 @@
 """Round-trip checks of the actual PDF and workbook generated from reviewed records."""
 
+from importlib import reload
 from io import BytesIO
 
 import fitz
@@ -11,10 +12,10 @@ async def test_reviewed_records_round_trip_and_readback_rejects_dropped_fields(c
     from app.database import async_session
     from app.models import Deal
     from app.services.analysis import REGISTRY, flatten
-    from scripts.verify_review_surfaces import (
-        SurfaceMismatch, _expected_reviewed_details, _read_pdf_reviewed_details,
-        _read_xlsx_reviewed_details, verify_review_surfaces,
-    )
+    from scripts import verify_review_surfaces
+
+    # The client fixture reloads the app against its isolated database.
+    verifier = reload(verify_review_surfaces)
     new_path = "management.operating_reserve"
     monkeypatch.setitem(REGISTRY, new_path, ("currency", "Operating reserve"))
 
@@ -64,7 +65,7 @@ async def test_reviewed_records_round_trip_and_readback_rejects_dropped_fields(c
     ids = [summary["id"] for summary in summaries]
     async with async_session() as db:
         deals = [await db.get(Deal, deal_id) for deal_id in ids]
-        audit = await verify_review_surfaces(db, deals, audit_scores=True)
+        audit = await verifier.verify_review_surfaces(db, deals, audit_scores=True)
     assert audit["summary_deals"] == audit["pdf_reports"] == 2
     assert audit["reviewed_fields"] > 12
 
@@ -77,6 +78,7 @@ async def test_reviewed_records_round_trip_and_readback_rejects_dropped_fields(c
     with BytesIO(response.content) as source:
         workbook = load_workbook(source, data_only=False)
     try:
+        assert verifier._read_xlsx_reviewed_details(workbook, summaries) == audit["reviewed_fields"]
         sheet = workbook["Reviewed Details"]
         observed = {(row[-1].value, row[1].value): row for row in sheet.iter_rows(min_row=2)}
         assert observed[first_id, unit_path][4].value == 20
@@ -103,8 +105,8 @@ async def test_reviewed_records_round_trip_and_readback_rejects_dropped_fields(c
             incomplete.seek(0)
             reread = load_workbook(incomplete, read_only=True, data_only=True)
             try:
-                with pytest.raises(SurfaceMismatch, match=r"project_details\.unit_count"):
-                    _read_xlsx_reviewed_details(reread, summaries)
+                with pytest.raises(verifier.SurfaceMismatch, match=r"project_details\.unit_count"):
+                    verifier._read_xlsx_reviewed_details(reread, summaries)
             finally:
                 reread.close()
     finally:
@@ -112,9 +114,9 @@ async def test_reviewed_records_round_trip_and_readback_rejects_dropped_fields(c
 
     report = await client.get(f"/api/reports/deal/{first_id}/pdf")
     assert report.status_code == 200, report.text
-    expected = _expected_reviewed_details(first["analysis"])
+    expected = verifier._expected_reviewed_details(first["analysis"])
     with fitz.open(stream=report.content, filetype="pdf") as document:
-        _read_pdf_reviewed_details(document, expected, first_id)
+        verifier._read_pdf_reviewed_details(document, expected, first_id)
         assert "PENDING_REVIEW_RAW_MARKER" not in " ".join(page.get_text() for page in document)
         found = False
         for page in document:
@@ -123,8 +125,8 @@ async def test_reviewed_records_round_trip_and_readback_rejects_dropped_fields(c
                 found = True
             page.apply_redactions()
         assert found
-        with pytest.raises(SurfaceMismatch, match=r"project_details\.unit_count"):
-            _read_pdf_reviewed_details(document, expected, first_id)
+        with pytest.raises(verifier.SurfaceMismatch, match=r"project_details\.unit_count"):
+            verifier._read_pdf_reviewed_details(document, expected, first_id)
     costs = next(check for check in second["analysis"]["readiness"]["checks"] if check["key"] == "unit_cost")
     assert costs["status"] == "incomplete"
     assert costs["detail"] == "Verify the total project cost."
