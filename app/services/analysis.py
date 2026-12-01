@@ -15,6 +15,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.canonical_metrics import HOLD_CASH_YIELD_PATHS, canonical_return_summary, get_path, primary_strategy
+from app.services.math_checker import MATH_CHECK_POLICY, TOTAL_EQUITY_PATH
 from app.services.return_schedules import SCHEDULE_KEY, active_sources_fingerprint, project_return_schedule
 from app.services.review_coverage import GROUP_REVIEWS_KEY, build_review_coverage
 from app.services.review_findings import FINDINGS_KEY, project_findings
@@ -571,7 +572,8 @@ def effective_scores(deal):
     analysis = analysis_for_deal(deal)
     stale = (scores.get("analysis_input_hash") != analysis["input_hash"]
              or scores.get("input_policy") != "accepted-facts-v1"
-             or scores.get("score_policy") != "observed-categories-v1")
+             or scores.get("score_policy") != "observed-categories-v1"
+             or scores.get("math_policy") != MATH_CHECK_POLICY)
     if stale:
         scores = score_accepted_deal(deal, deal.metrics or {})
     gate = dict(scores.get("data_quality") or {})
@@ -581,6 +583,31 @@ def effective_scores(deal):
 
     scores["comparison_basis"] = comparison_basis(scores, analysis["facts"])
     return scores
+
+
+def math_check_contexts(metrics, facts):
+    """Use accepted scopes and a current source check on a locked equity total."""
+    contexts = {path: dict(fact["identity"]) for path, fact in facts.items() if fact["state"] in ACCEPTED}
+    equity = facts.get(TOTAL_EQUITY_PATH) or {}
+    context = contexts.get(TOTAL_EQUITY_PATH)
+    if not context or context["basis"] not in {"unspecified", "unknown"}:
+        return contexts
+    if equity.get("state") != "manual" or not equity.get("locked"):
+        return contexts
+    provenance = (metrics.get("_provenance") or {}).get(TOTAL_EQUITY_PATH) or {}
+    checked = provenance.get("last_source_check") or {}
+    if provenance.get("source_check_version") != 1 or checked.get("status") != "confirmed":
+        return contexts
+    basis = (checked.get("context") or {}).get("basis")
+    citation = checked.get("citation") or {}
+    if not isinstance(basis, str) or not basis.strip() or not citation.get("source_document_hash"):
+        return contexts
+    locator = (("source_doc_id", "document_id"), ("source_document_hash", "content_hash"),
+               ("source_page", "page"), ("source_sheet", "sheet"), ("source_cell", "cell"))
+    if any(all(citation.get(field) == item.get(key) for field, key in locator)
+           for item in equity.get("evidence", [])):
+        context["basis"] = basis
+    return contexts
 
 
 def score_accepted_deal(deal, metrics):
@@ -602,8 +629,9 @@ def score_accepted_deal(deal, metrics):
         for path, fact in analysis["facts"].items() if fact["state"] in ACCEPTED
     }
     inputs["_verification"] = copy.deepcopy(metrics.get("_verification") or {})
-    scores = score_deal(inputs, math_checks=run_math_checks(inputs))
+    scores = score_deal(inputs, math_checks=run_math_checks(inputs, contexts=math_check_contexts(metrics, analysis["facts"])))
     scores["input_policy"] = "accepted-facts-v1"
+    scores["math_policy"] = MATH_CHECK_POLICY
     scores["analysis_input_hash"] = analysis["input_hash"]
     complete = scores["coverage"]["supported_categories"] == scores["coverage"]["total_categories"]
     can_score = complete and not analysis["questions"] and scores["data_quality"]["math_summary"]["fail"] == 0

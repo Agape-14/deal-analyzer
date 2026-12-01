@@ -34,7 +34,7 @@ export function PipelineTimeline({ deal }: { deal: DealDetail }) {
   const verificationAt = metrics._verification?.verified_at ?? pipeline.verify_finished_at ?? null;
   const mathAt = metrics._math_checks?.checked_at ?? null;
   const scoreReady = deal.scores?.overall != null || deal.scores?.provisional_overall != null;
-  const mathFails = metrics._math_checks?.summary?.fail ?? 0;
+  const mathFails = deal.scores?.data_quality?.math_summary?.fail ?? metrics._math_checks?.summary?.fail ?? 0;
   const pipelineStatus = String(pipeline.status ?? "").toLowerCase();
   const verifyStatus = String(pipeline.verify_status ?? "").toLowerCase();
   const pipelineFailed = pipelineStatus === "failed" || verifyStatus === "failed";

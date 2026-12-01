@@ -21,7 +21,7 @@ from app.services.market_data import fetch_market_data
 from app.services.cashflow_projector import project_cash_flows
 from app.services.waterfall_calculator import waterfall_from_deal
 from app.services.canonical_metrics import canonical_return_summary
-from app.services.analysis import analysis_for_deal, effective_scores
+from app.services.analysis import analysis_for_deal, effective_scores, math_check_contexts
 from app.services.financial_presentation import (
     RETURN_LABELS, accepted_return_fact, operating_fact_context, optional_sale_returns, return_context, return_evidence,
     cash_flow_check_context,
@@ -429,7 +429,8 @@ async def math_check_deal(deal_id: int, db: AsyncSession = Depends(get_db)):
     if not deal.metrics:
         raise HTTPException(status_code=400, detail="No metrics extracted yet.")
 
-    checks = run_math_checks(deal.metrics)
+    contexts = math_check_contexts(deal.metrics, analysis_for_deal(deal)["facts"])
+    checks = run_math_checks(deal.metrics, contexts=contexts)
     
     summary = {
         'pass': len([c for c in checks if c['status'] == 'pass']),
