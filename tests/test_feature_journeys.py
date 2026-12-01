@@ -85,6 +85,101 @@ async def test_return_values_agree_in_detail_compare_and_exports(client):
     assert "A < B & C" in text
 
 
+async def test_excel_exports_signed_reviewed_budget_components(client):
+    from app.database import async_session
+    from app.models import DealDocument
+
+    deal = await new_deal(client, "Reviewed development")
+    other = await new_deal(client, "Pending review")
+    url = f"/api/deals/{deal}"
+    amounts = {
+        "Land Cost": ("land_cost_total", 200_000),
+        "Hard Costs Total": ("hard_costs_total", 600_000),
+        "Soft Costs": ("soft_costs_total", 180_000),
+        "Land and Design Carry Costs": ("land_and_design_carry_costs", 20_000),
+        "Interim NOI Adjustment": ("interim_noi_adjustment", -10_000),
+        "Development Cost Before Financing": ("development_cost_before_financing", 990_000),
+        "Financing Costs": ("financing_costs", 100_000),
+        "Total Project Cost": ("total_project_cost", 1_090_001),
+    }
+    quotes = {label: f"{label} {'-' if value < 0 else ''}${abs(value):,}" for label, (_, value) in amounts.items()}
+    async with async_session() as db:
+        doc = DealDocument(
+            deal_id=deal, filename="synthetic-budget.pdf", file_path="synthetic-budget.pdf",
+            file_sha256="a" * 64, page_count=1, extracted_text="--- Page 1 ---\n" + "\n".join(quotes.values()),
+        )
+        db.add(doc)
+        await db.commit()
+        document_id = doc.id
+    review = f"{url}/review"
+    packet = await client.get(f"{review}/packet")
+    assert packet.status_code == 200, packet.text
+    facts = [{"path": f"construction_costs.{key}", "value": value, "currency": "USD",
+              "source_doc_id": document_id, "source_page": 1, "source_excerpt": quotes[label]}
+             for label, (key, value) in amounts.items()]
+    loaded = await client.post(f"{review}/draft", json={
+        "package_id": packet.json()["packet"]["package_id"], "facts": facts,
+    })
+    assert loaded.status_code == 200, loaded.text
+    draft = loaded.json()
+    assert all(not row["issue"] for row in draft["draft"]["rows"])
+    saved = await client.post(f"{review}/approve", json={
+        "draft_id": draft["draft"]["id"], "expected_revision": draft["revision"],
+        "paths": [fact["path"] for fact in facts],
+    })
+    assert saved.status_code == 200, saved.text
+
+    reported = await client.put(f"/api/deals/{other}", json={"metrics": {"construction_costs": {
+        key: value for label, (key, value) in amounts.items() if label in {
+            "Land and Design Carry Costs", "Interim NOI Adjustment", "Development Cost Before Financing",
+        }
+    }}})
+    assert reported.status_code == 200, reported.text
+    detail = (await client.get(url)).json()
+    costs = detail["analysis"]["accepted_metrics"]["construction_costs"]
+    for key, value in amounts.values():
+        assert costs[key] == value
+
+    ids = {"deal_ids": [other, deal]}
+    comparison = await client.post("/api/deals/compare", json=ids)
+    assert comparison.status_code == 200, comparison.text
+    assert comparison.json()["deals"][1]["analysis"]["accepted_metrics"]["construction_costs"] == costs
+    response = await client.post("/api/deals/compare/export", json=ids)
+    assert response.status_code == 200, response.text
+    workbook = openpyxl.load_workbook(io.BytesIO(response.content), read_only=True, data_only=True)
+    try:
+        sheet = workbook["Deal Comparison"]
+        assert sheet["B1"].value == "Pending review"
+        rows = {}
+        in_budget = False
+        for label, unreviewed, reviewed in sheet.values:
+            if label == "CONSTRUCTION COSTS":
+                in_budget = True
+            elif label == "FINANCIAL PROJECTIONS":
+                break
+            elif in_budget and label in amounts:
+                rows[label] = (unreviewed, reviewed)
+    finally:
+        workbook.close()
+    for label, (_, value) in amounts.items():
+        assert rows[label] == (None, value)
+    exported = {label: row[1] for label, row in rows.items()}
+    development = sum(exported[label] for label in (
+        "Land Cost", "Hard Costs Total", "Soft Costs", "Land and Design Carry Costs", "Interim NOI Adjustment",
+    ))
+    assert development == exported["Development Cost Before Financing"]
+    assert abs(development + exported["Financing Costs"] - exported["Total Project Cost"]) <= 1
+
+    report = await client.get(f"/api/reports/deal/{deal}/pdf")
+    assert report.status_code == 200, report.text
+    with fitz.open(stream=report.content, filetype="pdf") as pdf:
+        text = " ".join(" ".join(page.get_text() for page in pdf).split())
+    assert "Land and design carry costs $20,000" in text
+    assert "Interim noi adjustment $-10,000" in text
+    assert "Development cost before financing $990,000" in text
+    assert "Total project cost $1,090,001" in text
+
+
 async def test_reviewed_return_scope_and_withholding_reach_all_outputs(client):
     from app.database import async_session
     from app.models import DealDocument

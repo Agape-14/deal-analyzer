@@ -34,6 +34,9 @@ BUDGET_ROWS = {
     "offsite_development_costs": "Offsite Development",
     "onsite_construction_costs": "Onsite Construction",
     "construction_leaseup_soft_costs": "Construction and Lease-up Soft Costs",
+    "land_and_design_carry_costs": "Land and Design Carry Costs",
+    "interim_noi_adjustment": "Interim NOI Adjustment",
+    "development_cost_before_financing": "Development Cost Before Financing",
 }
 SCORE_ROWS = {
     "overall": "Overall Score", "returns": "Returns Score", "market": "Market Score",

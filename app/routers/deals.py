@@ -753,6 +753,9 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
             ("Onsite Construction", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("onsite_construction_costs")),
             ("Construction and Lease-up Soft Costs", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("construction_leaseup_soft_costs")),
             ("Developer Fee", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("developer_fee_total")),
+            ("Land and Design Carry Costs", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("land_and_design_carry_costs")),
+            ("Interim NOI Adjustment", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("interim_noi_adjustment")),
+            ("Development Cost Before Financing", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("development_cost_before_financing")),
         ]),
         ("FINANCIAL PROJECTIONS", [
             ("Stabilized NOI", lambda d: (analyses[d.id]["accepted_metrics"].get("financial_projections") or {}).get("stabilized_noi")),
