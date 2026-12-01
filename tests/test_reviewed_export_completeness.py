@@ -7,14 +7,16 @@ from openpyxl import load_workbook
 import pytest
 
 @pytest.mark.asyncio
-async def test_reviewed_records_round_trip_and_readback_rejects_dropped_fields(client):
+async def test_reviewed_records_round_trip_and_readback_rejects_dropped_fields(client, monkeypatch):
     from app.database import async_session
     from app.models import Deal
-    from app.services.analysis import flatten
+    from app.services.analysis import REGISTRY, flatten
     from scripts.verify_review_surfaces import (
         SurfaceMismatch, _expected_reviewed_details, _read_pdf_reviewed_details,
         _read_xlsx_reviewed_details, verify_review_surfaces,
     )
+    new_path = "management.operating_reserve"
+    monkeypatch.setitem(REGISTRY, new_path, ("currency", "Operating reserve"))
 
     async def create_reviewed_deal(metrics, withheld=()):
         created = await client.post("/api/deals", json={"project_name": "Synthetic shared name"})
@@ -55,6 +57,7 @@ async def test_reviewed_records_round_trip_and_readback_rejects_dropped_fields(c
         },
         "market_location": {"market_rent_growth": -1.25},
         "sponsor_evaluation": {"sponsor_full_cycle_deals": 6},
+        "management": {"operating_reserve": 9_450},
     }, withheld={"project_details.entitlement_status"})
     second = await create_reviewed_deal({"project_details": {"unit_count": 12}})
     summaries = [second, first]
@@ -83,6 +86,8 @@ async def test_reviewed_records_round_trip_and_readback_rejects_dropped_fields(c
         assert "Total project cost ÷ reviewed unit count" == observed[first_id, cost_path][8].value
         assert observed[first_id, "construction_costs.land_and_design_carry_costs"][4].value == 0
         assert observed[first_id, "construction_costs.interim_noi_adjustment"][4].value == -42_000
+        assert observed[first_id, new_path][2].value == "Management"
+        assert observed[first_id, new_path][4].value == 9_450
         text_cell = observed[first_id, "project_details.unit_mix"][4]
         assert text_cell.value == long_mix and text_cell.data_type == "s"
         rate = observed[first_id, "target_returns.hold_scenario.cash_on_cash_return"][4]

@@ -13,7 +13,7 @@ from app.services.financial_presentation import (
     RETURN_LABELS, accepted_return_fact, cash_flow_check_context, operating_fact_context, optional_sale_returns,
     return_context, return_evidence, schedule_context, schedule_source, source_reference,
 )
-from app.services.reviewed_details import DETAIL_SECTIONS, DETAIL_STATUSES, detail_display, is_scoped_return, scoped_detail_context
+from app.services.reviewed_details import DETAIL_STATUSES, detail_display, detail_section, is_scoped_return, scoped_detail_context
 
 
 class SurfaceMismatch(ValueError):
@@ -91,8 +91,7 @@ def _expected_reviewed_details(analysis):
     expected = {}
     for path, (unit, label) in REGISTRY.items():
         fact = facts.get(path)
-        section = DETAIL_SECTIONS.get(path.split(".")[0])
-        if not section or not fact or fact["state"] not in ACCEPTED:
+        if not fact or fact["state"] not in ACCEPTED:
             continue
         value = fact["value"]
         if value is None or (isinstance(value, str) and not value.strip()) or value == []:
@@ -108,7 +107,7 @@ def _expected_reviewed_details(analysis):
         currency = identity.get("currency") or ""
         display = detail_display(value, unit, currency if currency.casefold() not in {"unknown", "unspecified"} else None)
         expected[path] = {
-            "unit": unit, "label": label, "section": section,
+            "unit": unit, "label": label, "section": detail_section(path),
             "value": display if unit == "waterfall_tiers" else value,
             "display": display, "status": DETAIL_STATUSES[fact["state"]],
             "context": scoped_detail_context(identity),

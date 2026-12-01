@@ -31,6 +31,11 @@ def is_scoped_return(path, unit):
     return path.startswith("target_returns.") and unit in {"percent", "multiple"} and path != "target_returns.total_fee_drag"
 
 
+def detail_section(path):
+    group = path.split(".")[0]
+    return DETAIL_SECTIONS.get(group, group.replace("_", " ").capitalize())
+
+
 def detail_display(value, unit, currency=None):
     if unit == "currency":
         amount = f"{value:,.2f}"
@@ -65,11 +70,10 @@ def reviewed_detail_rows(analysis):
     allowed_returns = published_return_paths(analysis)
     rows = []
     for path, fact in (analysis.get("facts") or {}).items():
-        section = DETAIL_SECTIONS.get(path.split(".")[0])
         spec = REGISTRY.get(path)
         status = DETAIL_STATUSES.get(fact.get("state"))
         value = fact.get("value")
-        if not section or not spec or not status or not present(value):
+        if not spec or not status or not present(value):
             continue
         unit, label = spec
         if is_scoped_return(path, unit):
@@ -85,7 +89,7 @@ def reviewed_detail_rows(analysis):
             currency = None
         display = detail_display(value, unit, currency)
         rows.append({
-            "path": path, "section": section, "label": label,
+            "path": path, "section": detail_section(path), "label": label,
             "value": display if unit == "waterfall_tiers" else value,
             "display": display, "unit": unit, "status": status,
             "context": scoped_detail_context(identity),
@@ -93,4 +97,4 @@ def reviewed_detail_rows(analysis):
             "source": source_reference(fact.get("evidence")) or None,
         })
     sections = {name: index for index, name in enumerate(DETAIL_SECTIONS.values())}
-    return sorted(rows, key=lambda row: (sections[row["section"]], row["path"]))
+    return sorted(rows, key=lambda row: (sections.get(row["section"], len(sections)), row["path"]))
