@@ -79,7 +79,9 @@ def test_readiness_checks_use_only_accepted_funding_budget_and_return_context():
     unread_page = source()
     unread_page["extraction_quality"]["empty_pages"] = [4]
     readiness, actual = checks(unread_page)
-    assert readiness["attention_count"] == 4
+    assert readiness["attention_count"] == 5
+    assert actual["unit_cost"]["status"] == "attention"
+    assert "two reviewed project totals" in actual["unit_cost"]["detail"]
     assert actual["sources"]["status"] == "incomplete"
     assert actual["budget"]["status"] == actual["funding"]["status"] == actual["returns"]["status"] == "attention"
     assert "return period" in actual["returns"]["detail"]
