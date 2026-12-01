@@ -162,6 +162,8 @@ def _read_xlsx_reviewed_details(workbook, summaries):
     }
     observed = set()
     for cells in rows:
+        if all(cell.value is None for cell in cells):
+            continue
         name, path, section, label, value, unit, status, context, formula, source, deal_id = (
             cell.value for cell in cells
         )
