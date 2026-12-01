@@ -14,7 +14,7 @@ from app.services.analysis_store import document_manifest
 from app.services.data_integrity import is_path_locked, now_iso
 from app.services.document_context import documents_fingerprint
 from app.services.document_versions import document_payloads, review_documents
-from app.services.source_evidence import fresh_audit_evidence, normalized_text, numeric_quote_error
+from app.services.source_evidence import fact_scope_error, fresh_audit_evidence, normalized_text, numeric_quote_error
 from app.services.review_coverage import GROUP_LABELS, GROUP_REVIEWS_KEY, source_reading
 from app.services.review_findings import SourceFinding, finding_rows, findings_output_schema
 from app.services.review_pdf_tables import table_fact_evidence, table_locators, table_number_warning
@@ -79,6 +79,8 @@ is not evidence that it is absent. Return an empty coverage array when unsure.
 Use findings for material source conflicts or useful source qualifications.
 Give each finding a short, stable title and exact supporting citations. A
 conflict needs two distinct quotes. Phrase findings as source observations.
+Use related_paths for up to four exact deal fields the finding helps explain.
+Use an empty list when the finding does not concern a particular field.
 If one PDF shows a complete annual LP cash-flow series for one class and
 scenario, include a return_crosscheck with its exact quoted years, signed
 cash amounts and scope. Include all years, including an explicit zero.
@@ -367,7 +369,7 @@ def _row_issue(fact, unit, citation, source_issue, context, metrics, current, *,
             if grouped_integer and value == int(token.replace(",", "").replace(".", "")):
                 citation["source_value_note"] = OCR_GROUPED_COST_NOTE
                 return ""
-    return error
+    return error or fact_scope_error(path, dimensions, citation)
 
 
 def draft_record(result, provider, usage=None):

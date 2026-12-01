@@ -85,31 +85,23 @@ PyMuPDF text extraction per page (MIN_TEXT_CHARS gate)
   └── record page diagnostics (source, chars) on DealDocument
   │
   ▼
-Tables via PyMuPDF find_tables() + images via page.get_images()
+Page text, tables, and workbook cell values are indexed for review
   │
   ▼
-POST /api/deals/{id}/extract
-  ├── per-doc extraction first (for conflict detection)
-  ├── union extraction over all docs (for the actual merge)
-  ├── Claude Opus 4.6, vision+text, max_tokens 8192
-  │     prompt: 181-line schema + nulls-only-on-absent rules
-  ├── smart_merge into existing deal.metrics (preserves, honors locks)
-  ├── detect_conflicts → red flags + conflict entries in provenance
-  ├── validate (Burke rules, asset-class aware)
-  └── staleness flags re-computed
+GET /api/deals/{id}/review/packet
+  └── prepares the source packet for Codex
 
-POST /api/deals/{id}/verify
-  ├── Claude Opus 4.6 with page images (up to 10)
-  ├── Returns audit_results[]: status + correct_value + source citation
-  ├── stamp_verification() — writes status + confidence onto provenance
-  └── optional auto_correct applies "wrong" → "correct_value"
+Codex result import or optional OpenAI credit review
+  ├── creates a draft with citations and alternative values
+  ├── preview checks the selected alternatives in a temporary analysis
+  └── approval validates citation context and persists accepted values
 
 GET /api/deals/{id}/quality
   └── Aggregates provenance into trust score + per-status counters
 ```
 
-Model selection lives in `app/config.py` — every AI call is overridable
-via env var, defaults pin the accuracy-critical paths to Opus 4.6.
+Codex is the default. Optional OpenAI credit review uses the model
+configured in `app/config.py` and the budget in `DEAL_REVIEW_MAX_USD`.
 
 ## 4. Auth + session
 
@@ -235,9 +227,8 @@ What's covered:
 - `test_soft_delete.py` — DELETE/restore/purge lifecycle
 - `test_notifications.py` — emit-by-upload, mark-read flows
 
-AI endpoints (`/extract`, `/verify`, `/chat`, `/market-research`) are
-not unit tested — they require `ANTHROPIC_API_KEY` and a real network
-call, and mocking them would just test the mock.
+Review tests cover local document reading, Codex approval, retired
+routes, and OpenAI review with simulated provider responses.
 
 ## 10. Deployment
 

@@ -3,21 +3,18 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AlertCircle, ArrowLeft, CheckCircle2, MapPin, Building2, Sparkles, FileDown, FileText, Loader2, RefreshCw } from "lucide-react";
+import { AlertCircle, ArrowLeft, CheckCircle2, MapPin, Building2, Sparkles, FileDown, FileText, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { BigScoreRing } from "@/components/deal-detail/score-ring";
 import { ScoreQualityBadge } from "@/components/deal-detail/score-quality-badge";
 import { FadeIn } from "@/components/motion";
 import { useCurrentUser } from "@/lib/auth-client";
-import { useCapabilities } from "@/lib/capabilities";
 import { api } from "@/lib/api";
 import { getHeadlineReturnMetrics } from "@/lib/return-metrics";
+import { sourceFindingsNeedReview } from "@/lib/review-attention";
 import { cn, fmtMoney, fmtMultiple, fmtPct } from "@/lib/utils";
-import type { DataQualityGate, DealDetail, DealQualitySummary } from "@/lib/types";
-
-const POLL_INTERVAL = 5_000;
-const DOCUMENT_REVIEW_TIMEOUT = 45 * 60_000;
+import type { DataQualityGate, DealDetail } from "@/lib/types";
 
 const STATUS_STYLES: Record<string, string> = {
   reviewing: "bg-muted/60 text-muted-foreground",
@@ -27,7 +24,6 @@ const STATUS_STYLES: Record<string, string> = {
   closed: "bg-chart-3/15 text-[hsl(var(--chart-3))] ring-1 ring-[hsl(var(--chart-3))/.3]",
 };
 
-type PipelineStep = "idle" | "extract" | "verify" | "score";
 type PipelineStatus = {
   status?: string;
   step?: string;
@@ -39,96 +35,34 @@ type PipelineStatus = {
   progress_pct?: number | null;
   estimated_total_seconds?: number | null;
 };
-type QualityResponse = { summary?: DealQualitySummary; stale_flags?: unknown[]; pipeline?: PipelineStatus | null };
 
 export function DealHero({ deal }: { deal: DealDetail }) {
   const router = useRouter();
   const { isAnalyst, loading } = useCurrentUser();
-  const { review, codexFirst } = useCapabilities();
   const metrics = deal.metrics ?? {};
   const [scoring, setScoring] = React.useState(false);
-  const [pipelineRunning, setPipelineRunning] = React.useState(false);
-  const [pipelineStep, setPipelineStep] = React.useState<PipelineStep>("idle");
-  const pipelineStepRef = React.useRef<PipelineStep>("idle");
-  const [pipelineStatus, setPipelineStatus] = React.useState<PipelineStatus | null>(
-    (metrics as { _pipeline?: PipelineStatus })._pipeline ?? null,
-  );
-  const mountedRef = React.useRef(true);
+  const pipelineStatus = (metrics as { _pipeline?: PipelineStatus })._pipeline ?? null;
   const locationBits = [deal.city, deal.state].filter(Boolean).join(", ") || deal.location;
   const visibleScore = deal.scores?.data_quality?.can_score === true ? deal.overall_score : null;
   const { headlineMultiple, primaryReturnLabel, primaryReturnValue } = getHeadlineReturnMetrics(deal);
   const gate = deal.scores?.data_quality;
-  const reviewSummary = deal.analysis ? `${deal.analysis.questions.length} material question groups. Accepted facts and evidence are shared across Summary, comparison and exports.` : dealReviewSummary(gate);
+  const questionCount = deal.analysis?.questions.length ?? 0;
+  const pendingSourceFindings = sourceFindingsNeedReview(deal.analysis?.findings);
+  const { questionStatus, reviewDestination, reviewLinkLabel } = questionCount > 0
+    ? { questionStatus: `${questionCount} material question${questionCount === 1 ? "" : "s"}`, reviewDestination: "questions", reviewLinkLabel: "Resolve next question" }
+    : pendingSourceFindings
+      ? { questionStatus: "Source findings need review", reviewDestination: "questions#source-findings", reviewLinkLabel: "Review source findings" }
+      : { questionStatus: "No material questions recorded", reviewDestination: "overview#reviewed-facts", reviewLinkLabel: "Inspect reviewed evidence" };
+  const reviewSummary = deal.analysis ? `${questionStatus}. Accepted facts and evidence are shared across Summary, comparison and exports.` : dealReviewSummary(gate);
   const viewerSummary = deal.analysis ? `${deal.analysis.coverage.accepted} of ${deal.analysis.coverage.total} recognized facts accepted. Source checks and analyst decisions are labeled separately.` : viewerScoreSummary(gate);
   const coverage = deal.analysis?.review_coverage;
   const coverageGaps = coverage?.attention_count ?? 0;
   const reviewStatusName = normalizedPipelineStatus(pipelineStatus);
+  const pipelineRunning = reviewStatusName === "running" || reviewStatusName === "queued";
   const showAnalystTools = !loading && isAnalyst;
-  const openAnalystTools = showAnalystTools && (pipelineRunning || reviewStatusName === "failed" || reviewStatusName === "running");
+  const openAnalystTools = showAnalystTools && (pipelineRunning || reviewStatusName === "failed");
   const docsRead = readableDocumentCount(deal);
   const totalDocs = (deal.documents ?? []).filter(doc => doc.included_in_review !== false).length;
-
-  const setCurrentPipelineStep = React.useCallback((step: PipelineStep) => {
-    pipelineStepRef.current = step;
-    setPipelineStep(step);
-  }, []);
-
-  React.useEffect(() => {
-    // Strict Mode runs setup, cleanup, then setup again in development.
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  async function runPipeline() {
-    setPipelineRunning(true);
-    setCurrentPipelineStep("extract");
-
-    try {
-      await api.post(`/api/deals/${deal.id}/review`);
-      setPipelineStatus({ status: "running", step: "extract", message: "Document review started. Reading all uploaded documents." });
-      toast.success("Document review started", {
-        description: "Reading documents, checking sources, and updating the score.",
-        duration: 5000,
-      });
-
-      await waitForDocumentReview(deal.id, (status) => {
-        setPipelineStatus(status);
-        setCurrentPipelineStep(pipelineStepFromStatus(status));
-      });
-      if (!mountedRef.current) return;
-
-      const message = "Values were extracted, source-checked, math-checked, and scored.";
-      setPipelineStatus({ status: "complete", step: "score", message });
-      toast.success("Document review complete", { description: message });
-      router.refresh();
-    } catch (e) {
-      const detail = (e as { detail?: string; message?: string })?.detail ?? (e as Error)?.message;
-      const timeout = isReviewTimeout(detail);
-      setPipelineStatus((current) => {
-        if (current?.status === "failed") return current;
-        const failedStep = pipelineStepRef.current === "idle" ? "extract" : pipelineStepRef.current;
-        return {
-          status: timeout ? "running" : "failed",
-          step: failedStep,
-          message: timeout ? "Document review is still running." : "Document review incomplete.",
-          error: detail,
-          error_kind: timeout ? "timeout" : null,
-        };
-      });
-      if (timeout) {
-        toast.warning("Document review is still running", { description: detail });
-      } else {
-        toast.error("Document review incomplete", { description: detail });
-      }
-    } finally {
-      if (mountedRef.current) {
-        setPipelineRunning(false);
-        setCurrentPipelineStep("idle");
-      }
-    }
-  }
 
   async function runScore() {
     setScoring(true);
@@ -144,8 +78,6 @@ export function DealHero({ deal }: { deal: DealDetail }) {
       setScoring(false);
     }
   }
-
-  const pipelineLabel = pipelineRunning ? pipelineStepLabel(pipelineStep) : "Review documents again";
 
   return (
     <FadeIn>
@@ -177,7 +109,12 @@ export function DealHero({ deal }: { deal: DealDetail }) {
             </div>
 
             <h1 className="text-2xl md:text-3xl font-semibold tracking-tight break-words">{deal.project_name}</h1>
-            {deal.analysis && <div className="mt-2 flex items-center flex-wrap gap-2 text-xs"><span className="text-muted-foreground">Revision {deal.analysis.version} · {deal.analysis.questions.length ? `${deal.analysis.questions.length} material questions` : "No material questions recorded"}</span><Link className="underline font-medium text-primary" href={`/deals/${deal.id}?tab=${deal.analysis.questions.length ? "questions" : "overview#reviewed-facts"}`}>{deal.analysis.questions.length ? "Resolve next question" : "Inspect reviewed evidence"}</Link></div>}
+            {deal.analysis && (
+              <div className="mt-2 flex items-center flex-wrap gap-2 text-xs">
+                <span className="text-muted-foreground">Revision {deal.analysis.version} · {questionStatus}</span>
+                <Link className="underline font-medium text-primary" href={`/deals/${deal.id}?tab=${reviewDestination}`}>{reviewLinkLabel}</Link>
+              </div>
+            )}
             {coverage && (coverageGaps > 0 || coverage.sources.status !== "read") && (
               <Link href={`/deals/${deal.id}?tab=overview#reviewed-facts`} className="mt-2 inline-block text-xs font-medium text-warning underline underline-offset-2">
                 {coverageGaps ? `${coverageGaps} review ${coverageGaps === 1 ? "area needs" : "areas need"} attention` : "Check source reading"}
@@ -214,7 +151,7 @@ export function DealHero({ deal }: { deal: DealDetail }) {
               <div>
                 <div className="hidden lg:block text-[10px] font-extrabold uppercase tracking-[0.14em] text-muted-foreground">Investment summary</div>
                 <div className="mt-2">
-                  {deal.analysis ? <span className="text-xs font-medium">{deal.analysis.questions.length ? `${deal.analysis.questions.length} question${deal.analysis.questions.length === 1 ? " remains" : "s remain"}` : "No material questions recorded"}</span> : <ViewerTrustBadge gate={gate} />}
+                  {deal.analysis ? <span className="text-xs font-medium">{questionStatus}</span> : <ViewerTrustBadge gate={gate} />}
                 </div>
                 <p className="hidden lg:block mt-3 text-xs leading-relaxed text-muted-foreground">{viewerSummary}</p>
                 {visibleScore == null && typeof deal.scores?.provisional_overall === "number" && <p className="mt-3 text-xs">
@@ -232,7 +169,7 @@ export function DealHero({ deal }: { deal: DealDetail }) {
                   Deal summary
                 </a>
               </Button>
-              {showAnalystTools && codexFirst && totalDocs > 0 && (
+              {showAnalystTools && totalDocs > 0 && (
                 <Button size="sm" asChild className="justify-center">
                   <a href={`/deals/${deal.id}?tab=documents#codex-review`}>Review with Codex</a>
                 </Button>
@@ -260,12 +197,6 @@ export function DealHero({ deal }: { deal: DealDetail }) {
                       <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{reviewSummary}</p>
                     </div>
                     <div className="grid gap-2">
-                      {!codexFirst && (
-                        <Button size="sm" onClick={runPipeline} disabled={pipelineRunning || scoring || review !== "configured"} className="justify-center">
-                          {pipelineRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-                          {pipelineLabel}
-                        </Button>
-                      )}
                       <Button size="sm" variant="secondary" onClick={runScore} disabled={scoring || pipelineRunning}>
                         {scoring ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
                         {scoring ? "Calculating..." : "Recalculate score"}
@@ -496,14 +427,14 @@ function pipelineNoticeCopy(status: PipelineStatus, category: string) {
     return {
       title: "Documents read - source check still needed",
       message: status.message || "Uploaded files were read, but source verification has not finished yet.",
-      nextStep: "If this message does not change, click Review documents again to finish source verification and scoring.",
+      nextStep: "Open Documents to review the sources with Codex.",
     };
   }
   if (statusName === "verify_complete") {
     return {
       title: "Sources checked - score update still needed",
       message: status.message || "Extracted values were checked against source documents and are ready to score.",
-      nextStep: "Click Recalculate score, or click Review documents again to re-read everything from scratch.",
+      nextStep: "Recalculate the score from the accepted facts, or open Documents to review the sources.",
     };
   }
   if (statusName !== "failed") {
@@ -517,42 +448,42 @@ function pipelineNoticeCopy(status: PipelineStatus, category: string) {
             : step === "score"
               ? "Updating score"
               : "Reviewing documents",
-      message: status.message || "The deal is being re-read, verified, and scored.",
-      nextStep: "Wait for this message to change before relying on the score.",
+      message: status.message || "Document review is in progress.",
+      nextStep: "Open Documents to see the current review status.",
     };
   }
   if (category === "ai_quota") {
     return {
       title: "Document review incomplete: API quota or credits exhausted",
       message: status.error || "The AI provider quota or credit balance was exhausted before document review finished.",
-      nextStep: "Add API credits or update billing, then click Review documents again.",
+      nextStep: "Continue with Codex in Documents, or check the API credit balance.",
     };
   }
   if (category === "ai_rate_limit") {
     return {
       title: "Document review incomplete: API rate limit hit",
       message: status.error || "The AI provider rate limit was reached before document review finished.",
-      nextStep: "Wait for the rate-limit window to reset, then click Review documents again.",
+      nextStep: "Continue with Codex in Documents or try the API review later.",
     };
   }
   if (category === "ai_temporarily_unavailable") {
     return {
       title: "Document review incomplete: AI provider unavailable",
       message: status.error || "The AI provider was temporarily unavailable before document review finished.",
-      nextStep: "Wait a few minutes, then click Review documents again.",
+      nextStep: "Continue with Codex in Documents or try the API review later.",
     };
   }
   if (category === "timeout") {
     return {
       title: "Document review is taking longer than expected",
       message: status.error || status.message || "The review may still be running in the background.",
-      nextStep: "Refresh this page in a few minutes. If it has not advanced, click Review documents again.",
+      nextStep: "Open Documents to check the status or continue with Codex.",
     };
   }
   return {
     title: "Document review incomplete",
     message: status.error || status.message || "Document review did not finish.",
-    nextStep: "Fix the issue shown above, then click Review documents again.",
+    nextStep: "Open Documents to continue with Codex or check the API review status.",
   };
 }
 
@@ -612,47 +543,3 @@ function pipelineFailureCategory(status: PipelineStatus): string {
   return "unknown";
 }
 
-async function waitForDocumentReview(
-  dealId: number,
-  onStatus?: (status: PipelineStatus | null) => void,
-): Promise<PipelineStatus> {
-  const start = Date.now();
-  while (Date.now() - start < DOCUMENT_REVIEW_TIMEOUT) {
-    await sleep(POLL_INTERVAL);
-    const res = await api.get<QualityResponse>(`/api/deals/${dealId}/quality`);
-    const polledStatus = res.pipeline ?? null;
-    if (polledStatus) onStatus?.(polledStatus);
-    const statusName = normalizedPipelineStatus(polledStatus);
-    if (statusName === "failed") {
-      throw new Error(polledStatus?.error || polledStatus?.message || "Document review failed.");
-    }
-    if (statusName === "complete") return polledStatus ?? { status: "complete", step: "score" };
-  }
-  throw new Error("Document review is taking longer than expected. It may still be running in the background. Refresh this page in a few minutes before relying on the score.");
-}
-
-function pipelineStepLabel(step: PipelineStep): string {
-  switch (step) {
-    case "extract":
-      return "Reading documents...";
-    case "verify":
-      return "Checking sources...";
-    case "score":
-      return "Updating score...";
-    default:
-      return "Working...";
-  }
-}
-
-function pipelineStepFromStatus(status: PipelineStatus | null): PipelineStep {
-  const step = String(status?.step ?? "").toLowerCase();
-  if (step === "extract" || step === "verify" || step === "score") return step;
-  const statusName = normalizedPipelineStatus(status);
-  if (statusName === "extract_complete") return "verify";
-  if (statusName === "verify_complete") return "score";
-  return "extract";
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}

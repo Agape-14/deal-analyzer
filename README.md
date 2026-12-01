@@ -1,11 +1,9 @@
 # Kenyon Deal Analyzer
 
-Institutional-grade real-estate deal analysis for a single operator.
-Upload an offering memorandum, let Claude extract the metrics, verify
-against the source PDFs, score against Burke-inspired rules, and
-compare deals head-to-head. Track investments, distributions, and
-portfolio performance. See competing apartments, amenities, and HUD
-rent context on a satellite map.
+Upload real-estate deal documents, review cited figures with Codex, and
+approve the values that feed deal scoring and comparisons. Track investments,
+distributions, and portfolio performance. See nearby amenities and rental
+context on the location map.
 
 ```
 ┌────────── Next.js 15 (App Router) ──────────┐    ┌───── FastAPI ─────┐
@@ -56,16 +54,16 @@ For Railway deployment, see [`DEPLOY.md`](DEPLOY.md).
 ## Tech stack
 
 **Backend** — FastAPI 0.x · SQLAlchemy async (aiosqlite) · Alembic ·
-PyMuPDF + Tesseract for PDF / OCR · Anthropic SDK · httpx · bcrypt
+PyMuPDF + Tesseract for PDF / OCR · httpx · bcrypt
 (auth) · Starlette SessionMiddleware (cookie signing).
 
 **Frontend** — Next.js 15 App Router · React 19 · TypeScript (strict) ·
 Tailwind · Framer Motion · Recharts · MapLibre GL · Radix UI
 primitives · Sonner (toasts) · cmdk (command palette).
 
-**Services** — Anthropic Opus 4.6 (extract, verify) + Sonnet 4.6
-(market research, chat) · OpenStreetMap Nominatim + Overpass (free) ·
-HUD Fair Market Rent API (free) · Optional: Brave Search.
+**Services** — Codex review handoff · optional OpenAI API credit review ·
+OpenStreetMap Nominatim and Overpass · HUD Fair Market Rents ·
+optional Brave Search.
 
 ## Architecture
 
@@ -77,10 +75,10 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for a deeper read. Highlights:
   conflicts are flagged, not silently resolved. `smart_merge` in
   `app/services/data_integrity.py` is the single entry point.
 
-- **Extraction pipeline** — upload → PyMuPDF text + OCR fallback for
-  scanned pages → Claude (vision) fills the metric schema → validate
-  (Burke rules, asset-class-aware) → score (7 weighted categories) →
-  optional `verify` pass against source PDFs.
+- **Review pipeline** — read uploaded PDFs and workbooks locally. Send a
+  source packet to Codex and import the cited draft, or request an OpenAI
+  draft if the API credit option is enabled. Preview selected values
+  before approval and validate their citations, funding, and return context.
 
 - **Rate limiting** — in-memory token buckets on AI / upload / auth
   paths. Keyed by session user when available, else client IP.
@@ -93,17 +91,16 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for a deeper read. Highlights:
 
 | Variable | Used for | Default |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | extract / verify / chat / market | — |
+| `DEAL_REVIEW_PROVIDER` | Enable optional credits with `openai` | `codex` |
+| `OPENAI_API_KEY` | Project key required for optional API review | — |
+| `DEAL_REVIEW_MAX_USD` | Spending limit per API review | `10` |
+| `DEAL_REVIEW_AUTO_AFTER_UPLOAD` | Automatically queue configured OpenAI review | `0` |
 | `AUTH_USERNAME` | login username | `admin` |
 | `AUTH_PASSWORD_HASH` | bcrypt hash from `python -m app.auth hash ...` | — (auth off) |
 | `AUTH_SECRET` | session cookie signing key (32+ chars) | ephemeral |
 | `SESSION_HTTPS_ONLY` | cookie Secure flag | auto (`1` on Railway) |
 | `DB_DIR` | where SQLite lives | repo root |
 | `DATABASE_URL` | override to use Postgres etc. | — |
-| `MODEL_EXTRACT` | Anthropic model for extraction | `claude-opus-4-6` |
-| `MODEL_VERIFY` | model for verification | `claude-opus-4-6` |
-| `MODEL_MARKET` | model for market research | `claude-sonnet-4-6` |
-| `MODEL_CHAT` | model for analyst chat | `claude-sonnet-4-6` |
 | `HUD_API_TOKEN` | enables rent context on the map | — (optional) |
 | `BRAVE_API_KEY` | enables live search in `/market-research` | — (optional) |
 | `LOG_LEVEL` | Python logging level | `INFO` |
@@ -143,8 +140,9 @@ app/                  FastAPI app
   routers/            one file per resource (deals.py is the big one)
   services/           pure-ish business logic
     data_integrity.py smart_merge / conflicts / provenance / locks
-    deal_extractor.py Anthropic extract pipeline
-    deal_verifier.py  second-pass AI audit
+    deal_extractor.py review field definitions and normalization
+    source_evidence.py citation matching and source validation
+    openai_review.py optional API review draft
     deal_scorer.py    7 weighted categories
     deal_validator.py Burke rules (asset-class aware)
     math_checker.py   deterministic arithmetic sanity
@@ -154,7 +152,7 @@ app/                  FastAPI app
     pipeline_analytics.py  dashboard widget data
     pdf_extractor.py  PyMuPDF + OCR
     location_intelligence.py Nominatim + Overpass + HUD
-    market_data.py    Brave + Claude market synthesis
+    market_data.py    structured market data
     notifications.py  emit / mark-read helpers
 
 alembic/              migrations (env.py uses our Base + DATABASE_URL)

@@ -12,8 +12,10 @@ from app.database import get_db
 from app.permissions import require_analyst
 from app.routers.analysis import get_deal
 from app.routers.field_edits import _refresh_integrity
+from app.services.analysis import build_analysis
 from app.services.analysis_store import document_manifest
 from app.services.data_integrity import now_iso
+from app.services.financial_presentation import RETURN_LABELS, accepted_return_fact, return_context
 from app.services.return_crosscheck import CROSSCHECK_KEY, checked_return_crosscheck
 from app.services.review_findings import FINDINGS_KEY, apply_findings, project_findings
 from app.services.review_jobs import public_pipeline
@@ -82,21 +84,61 @@ class ReviewApproval(BaseModel):
     apply_return_crosscheck: bool = False
 
 
-@router.post("/{deal_id}/review/approve")
-async def approve_draft(deal_id: int, approval: ReviewApproval, db: AsyncSession = Depends(get_db),
-                        request: Request = None):
+async def _current_approval_draft(deal_id, approval, db):
     deal = await get_deal(deal_id, db)
     if deal.revision != approval.expected_revision:
         raise HTTPException(409, "The deal changed. Reload the review before applying values.")
     docs = await load_documents(db, deal.id)
-    draft = draft_view(deal, docs)["draft"]
+    return deal, docs, draft_view(deal, docs)["draft"]
+
+
+def _published_return(analysis, key):
+    value = analysis["returns"].get(key)
+    fact = accepted_return_fact(analysis, key)
+    return {"value": value, "context": return_context(fact) if fact else ""}
+
+
+@router.post("/{deal_id}/review/preview")
+async def preview_draft(deal_id: int, approval: ReviewApproval, request: Request, response: Response,
+                        db: AsyncSession = Depends(get_db)):
+    deal, docs, draft = await _current_approval_draft(deal_id, approval, db)
+    actor = (current_user(request) or {}).get("u") or "Analyst"
+    metrics, _, _, _ = _prepare_draft_approval(deal, docs, draft, approval, actor)
+    manifest = document_manifest(docs)
+    before = build_analysis(deal.metrics, manifest, deal.property_type)
+    after = build_analysis(metrics, manifest, deal.property_type)
+
+    def readiness(analysis):
+        return {check["key"]: {"status": check["status"], "detail": check["detail"]}
+                for check in analysis["readiness"]["checks"]}
+
+    prior_checks, proposed_checks = readiness(before), readiness(after)
+    checks = [
+        {"key": check["key"], "label": check["label"], "before": prior_checks[check["key"]],
+         "after": proposed_checks[check["key"]]}
+        for check in after["readiness"]["checks"] if check["key"] in {"funding", "budget", "returns"}
+    ]
+    returns = []
+    for key, label in RETURN_LABELS:
+        prior, proposed = _published_return(before, key), _published_return(after, key)
+        if prior != proposed:
+            returns.append({"key": key, "label": label, "before": prior, "after": proposed})
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"draft_id": draft["id"], "revision": deal.revision, "checks": checks, "returns": returns}
+
+
+@router.post("/{deal_id}/review/approve")
+async def approve_draft(deal_id: int, approval: ReviewApproval, db: AsyncSession = Depends(get_db),
+                        request: Request = None):
+    deal, docs, draft = await _current_approval_draft(deal_id, approval, db)
     actor = (current_user(request) or {}).get("u") if request is not None else None
     counts = _stage_draft_approval(deal, docs, draft, approval, actor or "Analyst")
     await _commit_review(db, "The deal changed. Reload the review before applying values.")
     return {**_public_draft(deal, docs), **counts}
 
 
-def _stage_draft_approval(deal, docs, draft, approval, actor, *, finding_decision=None):
+def _prepare_draft_approval(deal, docs, draft, approval, actor, *, finding_decision=None):
+    """Validate the selection and prepare a copy without mutating the persisted deal."""
     if not draft or draft["stale"] or draft["id"] != approval.draft_id:
         raise HTTPException(409, "This draft is no longer current. Refresh the review before applying values.")
     paths = set(approval.paths)
@@ -122,8 +164,7 @@ def _stage_draft_approval(deal, docs, draft, approval, actor, *, finding_decisio
     finding_rows = [row for row in draft["findings"] if not row["issue"] and row["id"] in finding_ids]
     if len(finding_rows) != len(finding_ids):
         raise HTTPException(422, "Some selected findings have unresolved source checks.")
-    record = deal.metrics[DRAFT_KEY]
-    result = ReviewResult.model_validate(record["result"])
+    result = ReviewResult.model_validate(deal.metrics[DRAFT_KEY]["result"])
     metrics = apply_rows(deal, docs, rows, coverage)
     for row in chosen:
         path = row["path"]
@@ -150,13 +191,23 @@ def _stage_draft_approval(deal, docs, draft, approval, actor, *, finding_decisio
     if finding_decision:
         finding_id, decision_record = finding_decision
         metrics[FINDINGS_KEY][finding_id]["decision"] = decision_record
+    counts = {"applied": len(rows), "coverage_applied": len(coverage),
+              "findings_applied": len(finding_rows), "return_crosscheck_applied": approval.apply_return_crosscheck}
+    return metrics, result, paths, counts
+
+
+def _stage_draft_approval(deal, docs, draft, approval, actor, *, finding_decision=None):
+    metrics, result, paths, counts = _prepare_draft_approval(
+        deal, docs, draft, approval, actor, finding_decision=finding_decision,
+    )
+    record = deal.metrics[DRAFT_KEY]
     _refresh_integrity(deal, metrics)
     metrics = deal.metrics
     new_package_id = package_identity(deal, docs)
     remaining = [fact for fact in result.facts if fact.path not in paths]
-    remaining_coverage = [row for row in result.coverage if row.group not in coverage_groups]
+    remaining_coverage = [row for row in result.coverage if row.group not in approval.coverage_groups]
     remaining_findings = [
-        item for item, row in zip(result.findings, draft["findings"]) if row["id"] not in finding_ids
+        item for item, row in zip(result.findings, draft["findings"]) if row["id"] not in approval.finding_ids
     ]
     remaining_check = result.return_crosscheck if not approval.apply_return_crosscheck else None
     if remaining or remaining_coverage or remaining_findings or remaining_check:
@@ -166,8 +217,7 @@ def _stage_draft_approval(deal, docs, draft, approval, actor, *, finding_decisio
     attempt = metrics.get(ATTEMPT_KEY) or {}
     if attempt.get("completed") and attempt.get("package_id") == result.package_id:
         metrics[ATTEMPT_KEY] = {**attempt, "package_id": new_package_id}
-    return {"applied": len(rows), "coverage_applied": len(coverage),
-            "findings_applied": len(finding_rows), "return_crosscheck_applied": approval.apply_return_crosscheck}
+    return counts
 
 
 async def _commit_review(db, conflict_message):

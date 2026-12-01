@@ -1,19 +1,13 @@
 "use client";
 
 import * as React from "react";
-import { useRouter } from "next/navigation";
-import { ShieldCheck, AlertTriangle, Clock, RefreshCw, Loader2, ChevronDown } from "lucide-react";
-import { toast } from "sonner";
+import { ShieldCheck, AlertTriangle, Clock, FileText, ChevronDown } from "lucide-react";
 import { motion } from "framer-motion";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { AiUsagePanel } from "@/components/deal-detail/ai-usage-panel";
-import { api } from "@/lib/api";
 import { cn, fmtDate } from "@/lib/utils";
 import type { DataQualityGate, DealQualitySummary } from "@/lib/types";
-
-const POLL_INTERVAL = 5_000;
-const POLL_TIMEOUT = 5 * 60_000;
 
 type QualityPanelValue = DealQualitySummary | DataQualityGate | undefined;
 
@@ -26,68 +20,7 @@ export function QualityPanel({
   quality: QualityPanelValue;
   documents: Array<{ filename: string; extraction_quality?: { quality_score: number | null; ocr_pages: number; empty_pages: number[] } | null }>;
 }) {
-  const router = useRouter();
-  const [busy, setBusy] = React.useState<"extract" | null>(null);
   const [expanded, setExpanded] = React.useState(false);
-  const pollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
-
-  React.useEffect(() => {
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
-    };
-  }, []);
-
-  function startPolling(beforeTs: string | null) {
-    if (pollRef.current) clearInterval(pollRef.current);
-    const start = Date.now();
-
-    pollRef.current = setInterval(async () => {
-      if (Date.now() - start > POLL_TIMEOUT) {
-        if (pollRef.current) clearInterval(pollRef.current);
-        pollRef.current = null;
-        setBusy(null);
-        toast.info("Still running - refresh manually when ready.");
-        return;
-      }
-      try {
-        const res = await api.get<{ summary: DealQualitySummary; pipeline?: { status?: string; error?: string | null } | null }>(`/api/deals/${dealId}/quality`);
-        const newTs = res.summary?.last_extracted_at;
-        const status = String(res.pipeline?.status ?? "").toLowerCase();
-        if (status === "failed") {
-          if (pollRef.current) clearInterval(pollRef.current);
-          pollRef.current = null;
-          setBusy(null);
-          toast.error("Document review stopped", { description: res.pipeline?.error ?? undefined });
-          router.refresh();
-          return;
-        }
-        if (status === "complete" || (newTs && newTs !== beforeTs)) {
-          if (pollRef.current) clearInterval(pollRef.current);
-          pollRef.current = null;
-          setBusy(null);
-          toast.success(status === "complete" ? "Document review complete" : "Documents read", {
-            description: status === "complete" ? "Values were source-checked, math-checked, and scored." : "Source checking and scoring will continue automatically.",
-          });
-          router.refresh();
-        }
-      } catch {
-        // network blip - keep polling
-      }
-    }, POLL_INTERVAL);
-  }
-
-  async function runExtract() {
-    setBusy("extract");
-    try {
-      const beforeExtractTs = isQualitySummary(quality) ? quality.last_extracted_at : null;
-      await api.post(`/api/deals/${dealId}/review`);
-      toast.success("Document review started - source checking and scoring will run automatically.", { duration: 5000 });
-      startPolling(beforeExtractTs);
-    } catch (e) {
-      toast.error("Document review failed to start", { description: (e as { detail?: string })?.detail });
-      setBusy(null);
-    }
-  }
 
   const q = isQualitySummary(quality) ? quality : undefined;
   const gate = q?.data_quality ?? (isDataQualityGate(quality) ? quality : undefined);
@@ -123,8 +56,6 @@ export function QualityPanel({
     : null;
   const stale = ageDays != null && ageDays >= 60;
 
-  const busyLabel = busy === "extract" ? "Reviewing documents..." : null;
-
   return (
     <Card elevated className="p-6">
       <div className="flex items-start justify-between gap-6 flex-wrap">
@@ -155,20 +86,19 @@ export function QualityPanel({
               )}
             </div>
             <p className="text-xs text-muted-foreground mt-0.5">
-              {busyLabel
-                ? busyLabel
-                : total === 0 && !gate
-                  ? "No metrics extracted yet - upload an OM and review the documents."
-                  : trust != null
-                    ? `${gate ? "Gate confidence" : "Trust score"} ${trust}%${total ? ` - ${total} tracked field${total === 1 ? "" : "s"}` : ""}`
-                    : ""}
+              {total === 0 && !gate
+                ? "Upload a deal packet and review it with Codex."
+                : trust != null
+                  ? `${gate ? "Gate confidence" : "Trust score"} ${trust}%${total ? ` - ${total} tracked field${total === 1 ? "" : "s"}` : ""}`
+                  : ""}
             </p>
           </div>
         </div>
 
-        <Button size="sm" onClick={runExtract} disabled={busy !== null}>
-          {busy === "extract" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-          Review documents
+        <Button size="sm" asChild>
+          <a href={`/deals/${dealId}?tab=documents#codex-review`}>
+            <FileText className="h-3.5 w-3.5" /> Open document review
+          </a>
         </Button>
       </div>
 

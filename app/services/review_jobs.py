@@ -16,7 +16,7 @@ from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.database import async_session
-from app.config import openai_review_configured, paid_review_enabled, require_paid_review_enabled, PAID_REVIEW_PAUSED_MESSAGE
+from app.config import LEGACY_REVIEW_RETIRED_MESSAGE, LegacyReviewRetired, openai_review_configured
 from app.models import Deal, DealDocument, ReviewJob
 
 log = logging.getLogger("kenyon.review_jobs")
@@ -33,6 +33,9 @@ def public_pipeline(deal):
     pipeline = dict((deal.metrics or {}).get("_pipeline") or {})
     job = deal.__dict__.get("review_job")
     if not job:
+        if pipeline.get("status") == "running" and pipeline.get("step") in {"extract", "verify"}:
+            pipeline.update(status="failed", job_status="paused",
+                            error=LEGACY_REVIEW_RETIRED_MESSAGE, message=LEGACY_REVIEW_RETIRED_MESSAGE)
         return pipeline
     if job.mode == "openai":
         messages = {
@@ -46,9 +49,9 @@ def public_pipeline(deal):
         return {"status": state, "step": "extract", "job_status": job.status, "message": messages.get(job.status, ""),
                 "updated_at": job.updated_at.isoformat(), "error": job.error,
                 "progress_pct": 100 if job.status == "complete" else 10}
-    if job.mode != "read" and not paid_review_enabled() and job.status in {"queued", "running", "paused"}:
-        pipeline.update(status="failed", job_status="paused", error=PAID_REVIEW_PAUSED_MESSAGE,
-            message=PAID_REVIEW_PAUSED_MESSAGE, updated_at=job.updated_at.isoformat())
+    if job.mode != "read" and job.status in {"queued", "running", "paused"}:
+        pipeline.update(status="failed", job_status="paused", error=LEGACY_REVIEW_RETIRED_MESSAGE,
+            message=LEGACY_REVIEW_RETIRED_MESSAGE, updated_at=job.updated_at.isoformat())
         return pipeline
     if job.status in {"queued", "running"}:
         pipeline.update(status="running", step=pipeline.get("step") or "extract", progress_pct=5 if job.status == "queued" else pipeline.get("progress_pct", 10),
@@ -66,7 +69,7 @@ async def enqueue_review(db, deal_id, *, mode="review", auto_correct=True):
         if not openai_review_configured():
             raise ValueError("OpenAI document review is not configured.")
     elif mode != "read":
-        require_paid_review_enabled()
+        raise LegacyReviewRetired()
     now = utcnow()
     ready_at = now + timedelta(seconds=20 if mode == "openai" and not auto_correct else 2)
     dialect = db.get_bind().dialect.name
@@ -123,7 +126,7 @@ async def heartbeat(job):
 
 
 async def execute_job(job):
-    from app.routers import deal_pipeline, deal_uploads
+    from app.routers import deal_uploads
     deal_id = job["deal_id"]
     async with async_session() as db:
         deal = await db.get(Deal, deal_id)
@@ -133,35 +136,25 @@ async def execute_job(job):
         from app.services.document_versions import review_documents
         docs = review_documents(docs)
         pending = [(doc.id, doc.file_path, os.path.splitext(doc.file_path)[1].lower()) for doc in docs if (doc.extraction_quality or {}).get("status") in {"queued", "extracting", "error"}]
+    # Jobs queued by older releases may still own the initial local document read.
     for doc_id, path, ext in pending:
-        await deal_uploads._extract_document_background(doc_id, path, ext, handoff=False)
+        await deal_uploads._extract_document_background(doc_id, path, ext)
     if job["mode"] == "read":
         return "complete"
     if job["mode"] == "openai":
         from app.services.credit_review_job import run_credit_review
         return await run_credit_review(job)
-    require_paid_review_enabled()
-    if job["mode"] == "review":
-        await deal_pipeline._run_document_review_background(deal_id)
-    elif job["mode"] == "extract":
-        await deal_pipeline._run_extract_background(deal_id)
-    else:
-        await deal_pipeline._run_verify_background(deal_id, job["auto_correct"])
-    async with async_session() as db:
-        deal = await db.get(Deal, deal_id)
-        if not deal or deal.deleted_at is not None:
-            return "cancelled"
-        pipeline = (deal.metrics or {}).get("_pipeline") or {}
-        expected = {"review": "complete", "extract": "extract_complete", "verify": "verify_complete"}[job["mode"]]
-        if pipeline.get("status") != expected:
-            raise RuntimeError(pipeline.get("error") or "Inputs changed or review did not finish; retrying the latest revision.")
-        return "questions" if (deal.analysis_snapshot or {}).get("questions") else "complete"
+    raise LegacyReviewRetired()
 
 
 def nonretryable_reason(error):
+    from app.services.openai_review import OpenAIReviewBlocked
+
+    if isinstance(error, LegacyReviewRetired):
+        return LEGACY_REVIEW_RETIRED_MESSAGE
+    if isinstance(error, OpenAIReviewBlocked):
+        return str(error)
     message = str(error).lower()
-    if "paid ai review is paused" in message:
-        return PAID_REVIEW_PAUSED_MESSAGE
     if any(term in message for term in ("credit balance", "insufficient credit", "billing", "payment required")):
         return "Provider credits are unavailable. Add credits, then retry from Documents."
     if getattr(error, "status_code", None) in {401, 403} or any(term in message for term in ("invalid api key", "authentication_error", "api_key environment variable is not set", "api key is required")):
@@ -181,7 +174,9 @@ async def finish_job(job, outcome, error=None):
         retry = job["mode"] != "openai" and error is not None and not blocked and job["attempt"] < 3
         state = "queued" if retry else "paused" if blocked else "failed" if error else outcome
         result = await db.execute(update(ReviewJob).where(ReviewJob.deal_id == row.deal_id, ReviewJob.lease_token == job["token"])
-            .values(status=case((ReviewJob.request_seq != job["seq"], "queued"), else_=state), lease_token=None, lease_until=None, error=blocked or (str(error)[:1500] if error else None),
+            .values(status=case((ReviewJob.request_seq != job["seq"], "queued"), else_=state), lease_token=None, lease_until=None,
+                    error=case((ReviewJob.request_seq != job["seq"], ReviewJob.error),
+                        else_=blocked or (str(error)[:1500] if error else None)),
                     next_attempt_at=case((ReviewJob.request_seq != job["seq"], ReviewJob.next_attempt_at),
                         else_=utcnow() + timedelta(seconds=30 * job["attempt"] if retry else 0)), updated_at=utcnow()))
         if result.rowcount != 1:
@@ -210,7 +205,7 @@ async def process_one_job():
     job = await claim_job()
     if not job:
         return False
-    if job["attempt"] > 3:
+    if job["mode"] in {"read", "openai"} and job["attempt"] > 3:
         await finish_job(job, "failed", RuntimeError("Review interrupted repeatedly; retry after checking the provider."))
         return True
     token = active_lease.set((job["deal_id"], job["token"]))
@@ -220,6 +215,8 @@ async def process_one_job():
         outcome = await execute_job(job)
     except asyncio.CancelledError:
         raise  # Lease expiry lets another process resume after shutdown/crash.
+    except LegacyReviewRetired as exc:
+        error = exc
     except Exception as exc:
         if job["mode"] == "openai":
             from app.services.review_drafts import ReviewError

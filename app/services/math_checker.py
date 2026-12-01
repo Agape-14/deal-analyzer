@@ -5,8 +5,19 @@ Independently recalculates every derived metric and cross-checks
 internal consistency. Catches errors that AI verification might miss.
 """
 
+import re
 
-def run_math_checks(metrics: dict) -> list[dict]:
+
+MATH_CHECK_POLICY = "construction-adjustments-v2"
+TOTAL_EQUITY_PATH = "deal_structure.total_equity_required"
+BUDGET_TOTAL_PATH = "construction_costs.total_project_cost"
+PROJECT_COST_PATH = "deal_structure.total_project_cost"
+CONTINGENCY_AMOUNT_PATH = "construction_costs.contingency_total"
+CONTINGENCY_PERCENT_PATH = "construction_costs.contingency_pct"
+HARD_COST_PATH = "construction_costs.hard_costs_total"
+
+
+def run_math_checks(metrics: dict, *, contexts=None) -> list[dict]:
     """
     Run deterministic math checks on all extracted metrics.
     Returns list of check results.
@@ -21,6 +32,8 @@ def run_math_checks(metrics: dict) -> list[dict]:
     }
     """
     results = []
+    if contexts is None:
+        contexts = metrics.get("_fact_context") or {}
     
     ds = metrics.get('deal_structure', {}) or {}
     tr = metrics.get('target_returns', {}) or {}
@@ -73,15 +86,19 @@ def run_math_checks(metrics: dict) -> list[dict]:
                 'formula': f'debt_amount should be ${construction_loan:,.0f} during development phase',
             })
     
-    # Total cost should = equity + debt + pref equity (approximately)
+    # A cited total equity figure may already include the preferred tranche.
     if equity and debt and total_cost:
-        calc_total = equity + debt + (pref_equity or 0)
+        basis = _scope_value(contexts, TOTAL_EQUITY_PATH, "basis")
+        includes_preferred = bool(re.match(r"^(?:total equity )?includes preferred equity\b", basis))
+        separate_preferred = pref_equity if not includes_preferred else None
+        calc_total = equity + debt + (separate_preferred or 0)
         diff_pct = abs(calc_total - total_cost) / total_cost * 100
-        components = f'${equity:,.0f} + ${debt:,.0f}'
-        if pref_equity:
-            components += f' + ${pref_equity:,.0f} (pref equity)'
+        equity_label = " (including preferred equity)" if includes_preferred else ""
+        components = f'${equity:,.0f}{equity_label} + ${debt:,.0f}'
+        if separate_preferred:
+            components += f' + ${separate_preferred:,.0f} (pref equity)'
         results.append({
-            'check': 'Total Project Cost = Equity + Debt' + (' + Pref Equity' if pref_equity else ''),
+            'check': 'Total Project Cost = Equity + Debt' + (' + Pref Equity' if separate_preferred else ''),
             'status': 'pass' if diff_pct < 1 else ('warn' if diff_pct < 5 else 'fail'),
             'expected': _fmt_dollar(calc_total),
             'actual': _fmt_dollar(total_cost),
@@ -409,9 +426,13 @@ def run_math_checks(metrics: dict) -> list[dict]:
     cc_land = _n(cc.get('land_cost_total'))
     cc_soft = _n(cc.get('soft_costs_total'))
     cc_contingency = _n(cc.get('contingency_total'))
-    cc_financing = _n(cc.get('financing_costs_total'))
+    cc_financing = _n(cc.get('financing_costs'))
+    if cc_financing is None:
+        cc_financing = _n(cc.get('financing_costs_total'))
     cc_dev_fee = _n(cc.get('developer_fee_total'))
     cc_reserves = _n(cc.get('reserves_total'))
+    cc_carry = _n(cc.get('land_and_design_carry_costs'))
+    cc_interim_noi = _n(cc.get('interim_noi_adjustment'))
 
     # Per-unit cross-checks
     if units and units > 0:
@@ -436,7 +457,8 @@ def run_math_checks(metrics: dict) -> list[dict]:
                 })
 
     # Sum of cost components vs total project cost
-    components = [c for c in [cc_hard, cc_land, cc_soft, cc_contingency, cc_financing, cc_dev_fee, cc_reserves] if c]
+    components = [c for c in [cc_hard, cc_land, cc_soft, cc_contingency, cc_financing, cc_dev_fee, cc_reserves,
+                              cc_carry, cc_interim_noi] if c]
     if len(components) >= 3 and (cc_total or total_cost):
         comp_sum = sum(components)
         ref_total = cc_total or total_cost
@@ -449,12 +471,28 @@ def run_math_checks(metrics: dict) -> list[dict]:
         if cc_financing: parts.append(f'Financing {_fmt_dollar(cc_financing)}')
         if cc_dev_fee: parts.append(f'Dev Fee {_fmt_dollar(cc_dev_fee)}')
         if cc_reserves: parts.append(f'Reserves {_fmt_dollar(cc_reserves)}')
+        if cc_carry is not None: parts.append(f'Land and design carry {_fmt_dollar(cc_carry)}')
+        if cc_interim_noi is not None: parts.append(f'Interim NOI adjustment {_fmt_dollar(cc_interim_noi)}')
+        scoped_paths = [f'construction_costs.{key}' for key, value in (
+            ('hard_costs_total', cc_hard), ('land_cost_total', cc_land), ('soft_costs_total', cc_soft),
+            ('contingency_total', cc_contingency),
+            ('financing_costs' if cc.get('financing_costs') is not None else 'financing_costs_total', cc_financing),
+            ('developer_fee_total', cc_dev_fee), ('reserves_total', cc_reserves),
+            ('land_and_design_carry_costs', cc_carry), ('interim_noi_adjustment', cc_interim_noi),
+        ) if value is not None]
+        scoped_paths.append(BUDGET_TOTAL_PATH if cc_total is not None else PROJECT_COST_PATH)
+        adjustment_scope_differs = (cc_carry is not None or cc_interim_noi is not None) and _scopes_disagree(contexts, scoped_paths)
+        status = 'pass' if diff_pct < 5 else ('warn' if diff_pct < 15 else 'fail')
+        difference = f'{diff_pct:.1f}% off ({_fmt_dollar(ref_total - comp_sum)} unaccounted)' if diff_pct > 1 else 'match'
+        if adjustment_scope_differs:
+            status = 'warn' if status == 'pass' else status
+            difference = 'The budget adjustments and costs use different source scopes. ' + difference
         results.append({
             'check': 'Cost Components ≈ Total Project Cost',
-            'status': 'pass' if diff_pct < 5 else ('warn' if diff_pct < 15 else 'fail'),
+            'status': status,
             'expected': _fmt_dollar(ref_total),
             'actual': _fmt_dollar(comp_sum),
-            'difference': f'{diff_pct:.1f}% off ({_fmt_dollar(ref_total - comp_sum)} unaccounted)' if diff_pct > 1 else 'match',
+            'difference': difference,
             'formula': ' + '.join(parts) + f' = {_fmt_dollar(comp_sum)}',
         })
 
@@ -484,19 +522,9 @@ def run_math_checks(metrics: dict) -> list[dict]:
             'formula': f'{_fmt_dollar(cc_hard)} / {sqft:,.0f} SF = ${calc_psf}/SF',
         })
 
-    # Contingency percentage cross-check
     cc_cont_pct = _n(cc.get('contingency_pct'))
-    if cc_contingency and cc_hard and cc_hard > 0 and cc_cont_pct:
-        calc_pct = round(cc_contingency / cc_hard * 100, 1)
-        diff = abs(calc_pct - cc_cont_pct)
-        results.append({
-            'check': 'Contingency % = Contingency / Hard Costs',
-            'status': 'pass' if diff < 0.5 else ('warn' if diff < 2 else 'fail'),
-            'expected': f'{calc_pct}%',
-            'actual': f'{cc_cont_pct}%',
-            'difference': f'{diff:.1f}pp off' if diff > 0.1 else 'match',
-            'formula': f'{_fmt_dollar(cc_contingency)} / {_fmt_dollar(cc_hard)} = {calc_pct}%',
-        })
+    if cc_contingency is not None and cc_cont_pct is not None:
+        results.append(_contingency_check(cc_contingency, cc_cont_pct, cc_hard, cc_total, total_cost, contexts))
 
     # ============================================
     # 6. INTERNAL CONSISTENCY CHECKS
@@ -602,6 +630,60 @@ def run_math_checks(metrics: dict) -> list[dict]:
     })
     
     return results
+
+
+def _scope_value(contexts, path, dimension):
+    context = contexts.get(path) if isinstance(contexts, dict) else None
+    value = context.get(dimension) if isinstance(context, dict) else None
+    text = " ".join(value.casefold().split()) if isinstance(value, str) else ""
+    return "" if text in {"unspecified", "unknown"} else text
+
+
+def _scopes_disagree(contexts, paths):
+    return any(len({value for path in paths if (value := _scope_value(contexts, path, dimension))}) > 1
+               for dimension in ("scenario", "period", "debt_phase", "currency"))
+
+
+def _contingency_check(amount, percent, hard_cost, budget_total, project_cost, contexts):
+    basis = _scope_value(contexts, CONTINGENCY_PERCENT_PATH, "basis")
+    denominator = re.fullmatch(
+        r"(?:(?:owner )?contingency (?:divided by|/|as a percent(?:age)? of|as % of) |percent(?:age)? of |% of )?"
+        r"(total project costs?|hard costs?)", basis,
+    )
+    label = "Hard Costs"
+    cost = hard_cost
+    paths = [CONTINGENCY_AMOUNT_PATH, CONTINGENCY_PERCENT_PATH, HARD_COST_PATH]
+    issue = ""
+    if denominator and denominator[1].startswith("total project"):
+        label = "Total Project Cost"
+        cost = budget_total if budget_total is not None else project_cost
+        paths = [CONTINGENCY_AMOUNT_PATH, CONTINGENCY_PERCENT_PATH]
+        if budget_total is not None:
+            paths.append(BUDGET_TOTAL_PATH)
+        if project_cost is not None:
+            paths.append(PROJECT_COST_PATH)
+        if budget_total is not None and project_cost is not None and abs(budget_total - project_cost) > 1:
+            issue = "The available project cost totals differ. Confirm the cited budget total."
+    elif basis and not denominator:
+        issue = "Confirm which costs the cited contingency percentage measures."
+    if not issue and _scopes_disagree(contexts, paths):
+        issue = "The contingency amount, percentage or cost total uses a different source scope."
+    if not issue and (cost is None or cost <= 0):
+        issue = f"The cited calculation needs a positive {label.lower()} amount."
+    if issue:
+        return {"check": "Contingency percentage basis", "status": "warn",
+                "expected": "A supported cost denominator", "actual": basis or "Unspecified",
+                "difference": issue, "formula": "Contingency amount ÷ costs cited for the percentage"}
+    calculated = round(amount / cost * 100, 1)
+    difference = abs(calculated - percent)
+    return {
+        "check": f"Contingency % = Contingency / {label}",
+        "status": "pass" if difference < 0.5 else ("warn" if difference < 2 else "fail"),
+        "expected": f"{calculated}%",
+        "actual": f"{percent}%",
+        "difference": f"{difference:.1f}pp off" if difference > 0.1 else "match",
+        "formula": f"{_fmt_dollar(amount)} / {_fmt_dollar(cost)} = {calculated}%",
+    }
 
 
 def _add_alias_consistency_checks(results: list[dict], rules: list[dict]) -> None:

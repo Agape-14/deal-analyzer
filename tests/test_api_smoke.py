@@ -2,8 +2,8 @@
 FastAPI test client. Confirms routing, schema validation, CRUD, and
 the data-integrity persistence paths work together.
 
-AI-gated routes (/extract, /verify, /chat, /market-research) are
-skipped — they require ANTHROPIC_API_KEY and a real network call.
+Optional provider requests are exercised with controlled responses in the
+review-draft tests.
 """
 
 import pytest
@@ -27,11 +27,13 @@ async def _new_deal(client, name="Test Deal", **kwargs):
 # ---------- healthz ---------- #
 
 
-async def test_healthz_reports_models_and_auth(client):
+async def test_healthz_reports_models_and_auth(client, monkeypatch):
+    monkeypatch.setenv("DEAL_REVIEW_PROVIDER", "codex")
     r = await client.get("/api/healthz")
     assert r.status_code == 200
     body = r.json()
-    assert "models" in body and "extract" in body["models"]
+    assert body["models"] == {}
+    assert body["environment"]["codex"]["configured"] is True
     assert "auth" in body
     assert "rate_limits" in body
 

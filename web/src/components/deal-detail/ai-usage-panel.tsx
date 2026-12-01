@@ -72,17 +72,14 @@ export function AiUsagePanel({ dealId }: { dealId: number }) {
 
   const latest = data.events.slice(0, 4);
   const hasUsage = data.totals.calls > 0;
-  const verifyCost = data.by_operation.verify?.estimated_cost_usd ?? 0;
-  const extractCost = data.by_operation.extract?.estimated_cost_usd ?? 0;
-  const dominantOperation = verifyCost > extractCost && verifyCost > 0 ? "verify" : extractCost > 0 ? "extract" : null;
 
   return (
     <div className="rounded-lg border border-border/80 bg-background p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <div className="text-sm font-semibold tracking-tight text-foreground">AI usage</div>
+          <div className="text-sm font-semibold tracking-tight text-foreground">Historical AI usage</div>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            Estimated Anthropic usage for this deal. Costs are based on saved token counts and configurable model pricing.
+            Saved Anthropic usage for this deal. OpenAI review costs appear on the review draft in Documents.
           </p>
         </div>
         <div className="rounded-lg border border-border/80 bg-muted/30 px-3 py-2 text-right">
@@ -110,15 +107,6 @@ export function AiUsagePanel({ dealId }: { dealId: number }) {
             </div>
           )}
 
-          {dominantOperation ? (
-            <div className="mt-4 rounded-lg border border-primary/20 bg-primary/5 p-3 text-xs leading-relaxed text-muted-foreground">
-              <span className="font-semibold text-foreground">Cost note: </span>
-              {dominantOperation === "verify"
-                ? "Most spend is source verification. Re-running unchanged documents should reuse cached source checks; upload or edit only when documents or values truly changed."
-                : "Most spend is document reading. Unchanged uploaded files should reuse the prior extraction instead of paying to read them again."}
-            </div>
-          ) : null}
-
           {latest.length > 0 && (
             <div className="mt-4 overflow-hidden rounded-lg border border-border/70">
               {latest.map((event, index) => (
@@ -145,7 +133,7 @@ export function AiUsagePanel({ dealId }: { dealId: number }) {
         </>
       ) : (
         <div className="mt-4 rounded-lg border border-dashed border-border/80 bg-muted/20 p-3 text-xs text-muted-foreground">
-          No persisted AI usage has been recorded for this deal yet. The next document review will populate this panel.
+          This deal has no saved Anthropic usage.
         </div>
       )}
     </div>

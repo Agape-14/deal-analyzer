@@ -65,3 +65,17 @@ test("dashboard hides resolved checks and remains analyst-only", () => {
     questions: [{ area: "Debt", issues: [{ path: "debt_amount", state: "missing" }] }],
   } }], false), "");
 });
+
+test("dashboard waits for pending source reads and links only actionable exceptions", () => {
+  const pending = { id: 8, filename: "Queued.pdf", status: "unread", reading_in_progress: true };
+  const deal = { id: 1, project_name: "Reading sources", analysis: {
+    questions: [],
+    review_coverage: { sources: { documents: [pending] } },
+    readiness: { checks: [{ key: "sources", label: "Document reading", status: "incomplete", detail: "Check source reading.", paths: [] }] },
+  } };
+  assert.equal(renderDashboard([deal]), "");
+  deal.analysis.review_coverage.sources.documents.push({ id: 9, filename: "Unread.xlsx", status: "partial" });
+  const html = renderDashboard([deal]);
+  assert.match(html, /href="\/deals\/1\?tab=documents#document-9"[^]*Unread\.xlsx/);
+  assert.doesNotMatch(html, /Queued\.pdf|document-8/);
+});

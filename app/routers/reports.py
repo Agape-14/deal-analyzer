@@ -34,6 +34,7 @@ from app.permissions import require_analyst
 from app.services.portfolio_analytics import portfolio_analytics
 from app.services.canonical_metrics import canonical_return_summary
 from app.services.analysis import analysis_for_deal, effective_scores
+from app.services.reviewed_details import reviewed_detail_rows
 from app.services.financial_presentation import (
     RETURN_LABELS, accepted_return_fact, operating_fact_context, optional_sale_returns, return_context, return_evidence,
     cash_flow_check_context,
@@ -128,6 +129,65 @@ def _pdf_operating_value(display, fact, styles):
     return Paragraph("<br/>".join(escape(part) for part in (display, context, source) if part), styles["Small"])
 
 
+def _pdf_reviewed_details(rows, styles):
+    """Keep each reviewed value readable and independently identifiable in PDF text."""
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import CondPageBreak, PageBreak, Paragraph, Spacer
+
+    label_style = ParagraphStyle(
+        "ReviewedDetailLabel", parent=styles["BodyText"],
+        fontSize=10, leading=13, spaceBefore=0, spaceAfter=2,
+        keepWithNext=1,
+    )
+    path_style = ParagraphStyle(
+        "ReviewedDetailPath", parent=styles["Small"],
+        fontName="Courier", fontSize=7.5, leading=10, spaceBefore=0, spaceAfter=4,
+        keepWithNext=0,
+    )
+    value_style = ParagraphStyle(
+        "ReviewedDetailValue", parent=styles["BodyText"],
+        fontSize=9.5, leading=13, spaceBefore=0, spaceAfter=5,
+        keepWithNext=0, splitLongWords=1,
+    )
+    metadata_style = ParagraphStyle(
+        "ReviewedDetailMetadata", parent=styles["Small"],
+        fontSize=8, leading=11, spaceBefore=0, spaceAfter=2,
+        keepWithNext=0, splitLongWords=1,
+    )
+
+    def plain_text(value):
+        # Approved text is content, never ReportLab markup. Keep its meaningful
+        # line breaks, including unit-mix rows, while allowing natural wrapping.
+        return escape(str(value)).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br/>")
+
+    flowables = [
+        PageBreak(),
+        Paragraph("Reviewed Details", styles["SectionHeading"]),
+        Paragraph("Published accepted facts, with their review status, context and source references.", styles["Small"]),
+        Spacer(1, 8),
+    ]
+    if not rows:
+        flowables.append(Paragraph("No reviewed details are available.", styles["Small"]))
+        return flowables
+    for row in rows:
+        # Reserve room for an entry heading and its first value lines, without
+        # putting a potentially multi-page value in an unsplittable table row.
+        flowables.append(CondPageBreak(72))
+        flowables.append(Paragraph(
+            f"<b>{plain_text(row['label'])}</b> · {plain_text(row['section'])}", label_style,
+        ))
+        flowables.append(Paragraph(plain_text(row["path"]), path_style))
+        # Readback contract: canonical path, then one plain display block, then
+        # the standalone Status line. Do not prefix or repeat the display value.
+        flowables.append(Paragraph(plain_text(row["display"]), value_style))
+        flowables.append(Paragraph(f"Status: {plain_text(row['status'])}", metadata_style))
+        for label, key in (("Context", "context"), ("Formula", "formula"), ("Source", "source")):
+            if row.get(key):
+                flowables.append(Paragraph(f"{label}: {plain_text(row[key])}", metadata_style))
+        flowables.append(Spacer(1, 9))
+    return flowables
+
+
 # ===== Deal PDF =====
 
 @router.get("/deal/{deal_id}/pdf")
@@ -200,13 +260,25 @@ async def deal_pdf_report(deal_id: int, db: AsyncSession = Depends(get_db)):
             c = scores.get(cat) or {}
             if c.get("notes"):
                 story.append(Paragraph(f"<b>{cat.title()}:</b> {escape(str(c['notes']))}", styles["Small"]))
+        calculation = (scores.get("returns") or {}).get("schedule_calculation")
+        if calculation:
+            story.append(Paragraph(
+                f"<b>Calculated schedule median:</b> {_fmt_pct(calculation['value'])}. "
+                "Each included source-quoted annual operating rate receives equal weight. "
+                "Quoted zero years count; unavailable years and one-off sale or refinance distributions are omitted.",
+                styles["Small"],
+            ))
+            for detail in (calculation.get("assumptions"), source_reference(calculation.get("evidence"))):
+                if detail:
+                    story.append(Paragraph(escape(detail), styles["Small"]))
     else:
         story.append(Paragraph("No scores computed yet.", styles["Small"]))
 
     # Deal structure
+    investment_class = analysis.get("investor_class")
     story.append(Paragraph("Deal Structure", styles["SectionHeading"]))
     story.append(_metric_table([
-        ("Investment Class", ds.get("investment_class") or "—"),
+        ("Investment Class", investment_class if investment_class and investment_class.casefold() not in {"unknown", "unspecified"} else "—"),
         ("Minimum Investment", _fmt_money(ds.get("minimum_investment"))),
         ("Total Project Cost", _fmt_money(ds.get("total_project_cost"))),
         ("Total Equity", _fmt_money(ds.get("total_equity_required"))),
@@ -217,7 +289,7 @@ async def deal_pdf_report(deal_id: int, db: AsyncSession = Depends(get_db)):
         ("Hold Period", f"{ds['hold_period_years']} years" if ds.get("hold_period_years") else "—"),
         ("Preferred Return", _pdf_return_value(_fmt_pct(ds["preferred_return"]), analysis["facts"].get("deal_structure.preferred_return"), styles)
          if ds.get("preferred_return") is not None else "—"),
-        ("GP Co-Invest", str(ds.get("gp_coinvest") or "—")),
+        ("GP Co-Invest", _fmt_pct(ds.get("gp_equity_coinvest_pct"))),
         ("Asset Mgmt Fee", _fmt_pct(ds.get("fees_asset_mgmt"))),
     ]))
 
@@ -292,12 +364,17 @@ async def deal_pdf_report(deal_id: int, db: AsyncSession = Depends(get_db)):
             story.append(_metric_table(rows))
 
     # Project details
+    project_cost_per_unit = (metrics.get("construction_costs") or {}).get("total_project_cost_per_unit")
+    unit_cost_reason = (analysis.get("unit_cost_check") or {}).get("detail")
+    unit_cost_display = _fmt_money(project_cost_per_unit)
+    if project_cost_per_unit is None and unit_cost_reason:
+        unit_cost_display = Paragraph(escape(unit_cost_reason), styles["Small"])
     story.append(Paragraph("Project Details", styles["SectionHeading"]))
     story.append(_metric_table([
-        ("Unit Count", str(pd_.get("unit_count") or "—")),
+        ("Unit Count", f"{pd_['unit_count']:,.0f}" if pd_.get("unit_count") is not None else "—"),
+        ("Total Project Cost per Unit", unit_cost_display),
         ("Total SqFt", f"{pd_['total_sqft']:,}" if pd_.get("total_sqft") else "—"),
-        ("Price / Unit", _fmt_money(pd_.get("price_per_unit"))),
-        ("Price / SqFt", _fmt_money(pd_.get("price_per_sqft"))),
+        ("Project Type", pd_.get("project_type") or "—"),
         ("Construction Type", pd_.get("construction_type") or "—"),
         ("Entitlement Status", pd_.get("entitlement_status") or "—"),
     ]))
@@ -339,8 +416,15 @@ async def deal_pdf_report(deal_id: int, db: AsyncSession = Depends(get_db)):
         story.append(Spacer(1, 12))
         story.append(Paragraph("Source Documents", styles["SectionHeading"]))
         for d in deal.documents:
-            line = f"• {d.filename}  ({d.doc_type}, {d.page_count} pages)"
+            description = d.doc_type
+            if d.page_count and d.page_count > 0:
+                unit = "sheet" if d.filename.lower().endswith((".xlsx", ".xlsm", ".xls", ".csv")) else "page"
+                suffix = "" if d.page_count == 1 else "s"
+                description = f"{description}, {d.page_count} {unit}{suffix}"
+            line = f"• {d.filename}  ({description})"
             story.append(Paragraph(escape(line), styles["Small"]))
+
+    story.extend(_pdf_reviewed_details(reviewed_detail_rows(analysis), styles))
 
     doc.build(story)
     buf.seek(0)

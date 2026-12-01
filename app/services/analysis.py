@@ -14,13 +14,14 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.services.canonical_metrics import HOLD_CASH_YIELD_PATHS, canonical_return_summary, primary_strategy
-from app.services.return_schedules import SCHEDULE_KEY, active_sources_fingerprint, project_return_schedule
+from app.services.canonical_metrics import HOLD_CASH_YIELD_PATHS, canonical_return_summary, get_path, primary_strategy
+from app.services.math_checker import MATH_CHECK_POLICY, TOTAL_EQUITY_PATH
+from app.services.return_schedules import SCHEDULE_KEY, active_sources_fingerprint, project_return_schedule, schedule_score_input
 from app.services.review_coverage import GROUP_REVIEWS_KEY, build_review_coverage
 from app.services.review_findings import FINDINGS_KEY, project_findings
 from app.services.review_readiness import review_readiness
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 11
 ACCEPTED = {"checked", "calculated", "manual"}
 BAD = {"wrong", "missing", "unverifiable", "stale", "math_failed"}
 RETURN_REVIEWS_KEY = "_return_reviews"
@@ -75,6 +76,7 @@ _register("financial_projections", "percent", "entry_cap_rate exit_cap_rate occu
 _register("construction_costs", "currency", "hard_costs hard_costs_total soft_costs soft_costs_total land_cost land_cost_total contingency contingency_total total_project_cost hard_costs_per_unit soft_costs_per_unit land_cost_per_unit total_project_cost_per_unit hard_costs_per_sqft")
 _register("construction_costs", "percent", "contingency_pct")
 _register("construction_costs", "currency", "preconstruction_soft_costs city_agency_fees offsite_development_costs onsite_construction_costs construction_leaseup_soft_costs financing_costs")
+_register("construction_costs", "currency", "land_and_design_carry_costs interim_noi_adjustment development_cost_before_financing")
 _register("financial_projections", "currency", "untrended_noi interest_only_debt_service amortizing_debt_service")
 _register("underwriting_checks", "multiple", "dscr")
 _register("underwriting_checks", "percent", "yield_on_cost break_even_occupancy")
@@ -156,7 +158,7 @@ def number(value, unit):
         elif unit == "multiple":
             value = value.removesuffix("x").strip()
         elif unit == "currency":
-            value = value.removeprefix("$").strip()
+            value = "-" + value[2:].strip() if value.startswith("-$") else value.removeprefix("$").strip()
     try:
         parsed = float(value)
         return parsed if math.isfinite(parsed) else None
@@ -168,7 +170,7 @@ def valid_number(path, value, unit):
     parsed = number(value, unit)
     if parsed is None:
         return None
-    if unit in {"currency", "count", "multiple", "years", "months"} and parsed < 0:
+    if unit in {"currency", "count", "multiple", "years", "months"} and parsed < 0 and path != "construction_costs.interim_noi_adjustment":
         return None
     if unit == "count" and not parsed.is_integer():
         return None
@@ -278,6 +280,82 @@ def group_for(path):
     if path.startswith("deal_structure"):
         return "Capital and terms"
     return "Property and operations"
+
+
+def _primary_strategy_with_accepted_terms(metrics, accepted, facts):
+    strategy = primary_strategy(metrics)
+    if strategy != "unknown":
+        return strategy
+
+    investment_strategy = get_path(accepted, "deal_structure.investment_strategy")
+    fallback = investment_strategy.strip().casefold() if isinstance(investment_strategy, str) else ""
+    if fallback not in {"hold", "sale"}:
+        return strategy
+
+    primary_path = "target_returns.primary_strategy"
+    primary_label = get_path(metrics, primary_path)
+    if primary_label is not None and (
+        not isinstance(primary_label, str) or primary_label.strip().casefold() not in {"", "unknown"}
+    ):
+        return strategy
+
+    primary_fact = facts.get(primary_path)
+    primary_source = (metrics.get("_provenance") or {}).get(primary_path)
+    if (primary_fact and primary_fact.state == "disputed") or (
+        isinstance(primary_source, dict) and (primary_source.get("conflict") or primary_source.get("source_challenge"))
+    ):
+        return strategy
+
+    return primary_strategy({
+        **metrics,
+        "target_returns": {**(metrics.get("target_returns") or {}), "primary_strategy": fallback},
+    })
+
+
+def _project_cost_per_unit(facts, property_type):
+    path = "construction_costs.total_project_cost_per_unit"
+    unit_path = "project_details.unit_count"
+    cost_paths = ("construction_costs.total_project_cost", "deal_structure.total_project_cost")
+    prior = facts.get(path)
+    units = facts.get(unit_path)
+    if not (prior or units or property_type in {"multifamily", "mixed-use", "development"}):
+        return None, None
+
+    def check(status, detail, paths):
+        return {"status": status, "detail": detail, "paths": paths}
+
+    if prior and prior.state in ACCEPTED:
+        return None, check("checked", "A reviewed project cost per unit is available.", [path])
+    if prior and (prior.locked or prior.state == "disputed"):
+        return None, check("attention", "Resolve the saved cost-per-unit conflict before using this figure.", [path])
+    if not units or units.state not in ACCEPTED or not units.value or units.value <= 0:
+        return None, check("incomplete", "Verify a positive unit count for the project.", [unit_path])
+    totals = [facts.get(key) for key in cost_paths]
+    if any(fact and fact.state == "disputed" for fact in totals):
+        return None, check("attention", "Resolve the disputed project total before calculating cost per unit.", list(cost_paths))
+    costs = [fact for fact in totals if fact and fact.state in ACCEPTED]
+    if not costs:
+        return None, check("incomplete", "Verify the total project cost.", list(cost_paths))
+    if len(costs) == 2 and abs(costs[0].value - costs[1].value) > 1:
+        return None, check("attention", "Reconcile the two reviewed project totals before calculating cost per unit.", list(cost_paths))
+
+    context = {}
+    for dimension in ("scenario", "debt_phase", "period", "currency"):
+        values = [getattr(fact.identity, dimension) for fact in [units, *reversed(costs)]]
+        scopes = {value.casefold(): value for value in values if value.casefold() not in {"unspecified", "unknown", ""}}
+        if len(scopes) > 1:
+            return None, check("attention", f"The reviewed inputs disagree on {dimension.replace('_', ' ')}.",
+                               [unit_path, *(fact.path for fact in costs)])
+        if scopes:
+            context[dimension] = next(iter(scopes.values()))
+    cost = costs[0]
+    unit, label = REGISTRY[path]
+    formula = "Total project cost ÷ reviewed unit count"
+    result = Fact(path=path, label=label, identity=identity(path, unit, context),
+                  value=round(cost.value / units.value, 2), state="calculated",
+                  formula=formula, reason=formula, dependencies=[cost.path, units.path],
+                  evidence=cost.evidence + units.evidence)
+    return result, check("checked", "Calculated from the reviewed project total and unit count.", result.dependencies)
 
 
 def build_analysis(metrics, documents=None, property_type="multifamily"):
@@ -409,6 +487,14 @@ def build_analysis(metrics, documents=None, property_type="multifamily"):
                            evidence=[e for f in inputs for e in f.evidence])
         reviewed_contexts[path] = formula_context
 
+    # A previously reported figure remains in the raw metrics for audit.
+    cost_per_unit, unit_cost_check = _project_cost_per_unit(facts, property_type)
+    if cost_per_unit:
+        facts[cost_per_unit.path] = cost_per_unit
+        reviewed_contexts[cost_per_unit.path] = cost_per_unit.identity.model_dump(
+            include={"scenario", "debt_phase", "period", "currency"},
+        )
+
     # Other historical derived values require a recorded dependency fingerprint.
     for path, fact in facts.items():
         if (provenance.get(path) or {}).get("source") == "calculated" and fact.state not in {"calculated", "manual"}:
@@ -420,7 +506,7 @@ def build_analysis(metrics, documents=None, property_type="multifamily"):
             set_path(accepted, path, fact.value)
     from app.services.model_limits import model_limits
     accepted["_model_limits"] = model_limits(metrics)
-    strategy = primary_strategy(metrics)
+    strategy = _primary_strategy_with_accepted_terms(metrics, accepted, facts)
     accepted.setdefault("target_returns", {})["primary_strategy"] = strategy
     accepted["_fact_context"] = {**contexts, **reviewed_contexts}
     selection = metrics.get("_analysis_context") or {}
@@ -492,10 +578,11 @@ def build_analysis(metrics, documents=None, property_type="multifamily"):
                   "impact": "The summary remains incomplete until these evidence or calculation questions are resolved."} for area, issues in sorted(grouped.items()) if issues]
     coverage = {"accepted": sum(f.state in ACCEPTED for f in facts.values()), "checked": sum(f.state == "checked" for f in facts.values()),
                 "manual": sum(f.state == "manual" for f in facts.values()), "calculated": sum(f.state == "calculated" for f in facts.values()), "total": len(facts)}
-    from app.services.financing_measures import project_financing
+    from app.services.financing_measures import CONSTRUCTION_LOAN_PATH, project_financing
 
-    financing = project_financing(metrics, documents, (accepted.get("deal_structure") or {}).get("debt_amount"))
     serialized_facts = {p: f.model_dump() for p, f in sorted(facts.items())}
+    financing = project_financing(metrics, documents, get_path(accepted, "deal_structure.debt_amount"),
+                                  serialized_facts.get(CONSTRUCTION_LOAN_PATH))
     review_coverage = build_review_coverage(metrics, serialized_facts, accepted, returns, schedule, documents, property_type)
     from app.services.return_crosscheck import project_return_crosscheck
 
@@ -505,6 +592,7 @@ def build_analysis(metrics, documents=None, property_type="multifamily"):
             "return_schedule": schedule, "financing": financing,
             "findings": project_findings(metrics, documents),
             "return_crosscheck": project_return_crosscheck(metrics, documents),
+            "unit_cost_check": unit_cost_check,
             "questions": questions, "coverage": coverage, "review_coverage": review_coverage, "documents": documents,
             "unclassified_paths": sorted(p for p in flat if p not in REGISTRY)}
     analysis["readiness"] = review_readiness(analysis)
@@ -536,11 +624,14 @@ def analysis_for_deal(deal, *, reading_documents=None):
 
 
 def effective_scores(deal):
+    from app.services.deal_scorer import SCORE_POLICY
+
     scores = copy.deepcopy(deal.scores or {})
     analysis = analysis_for_deal(deal)
     stale = (scores.get("analysis_input_hash") != analysis["input_hash"]
              or scores.get("input_policy") != "accepted-facts-v1"
-             or scores.get("score_policy") != "observed-categories-v1")
+             or scores.get("score_policy") != SCORE_POLICY
+             or scores.get("math_policy") != MATH_CHECK_POLICY)
     if stale:
         scores = score_accepted_deal(deal, deal.metrics or {})
     gate = dict(scores.get("data_quality") or {})
@@ -548,8 +639,37 @@ def effective_scores(deal):
     scores["data_quality"] = gate
     from app.services.score_comparison import comparison_basis
 
-    scores["comparison_basis"] = comparison_basis(scores, analysis["facts"])
+    calculation = (scores.get("returns") or {}).get("schedule_calculation")
+    facts = analysis["facts"]
+    if calculation:
+        facts = {**facts, calculation["path"]: calculation}
+    scores["comparison_basis"] = comparison_basis(scores, facts)
     return scores
+
+
+def math_check_contexts(metrics, facts):
+    """Use accepted scopes and a current source check on a locked equity total."""
+    contexts = {path: dict(fact["identity"]) for path, fact in facts.items() if fact["state"] in ACCEPTED}
+    equity = facts.get(TOTAL_EQUITY_PATH) or {}
+    context = contexts.get(TOTAL_EQUITY_PATH)
+    if not context or context["basis"] not in {"unspecified", "unknown"}:
+        return contexts
+    if equity.get("state") != "manual" or not equity.get("locked"):
+        return contexts
+    provenance = (metrics.get("_provenance") or {}).get(TOTAL_EQUITY_PATH) or {}
+    checked = provenance.get("last_source_check") or {}
+    if provenance.get("source_check_version") != 1 or checked.get("status") != "confirmed":
+        return contexts
+    basis = (checked.get("context") or {}).get("basis")
+    citation = checked.get("citation") or {}
+    if not isinstance(basis, str) or not basis.strip() or not citation.get("source_document_hash"):
+        return contexts
+    locator = (("source_doc_id", "document_id"), ("source_document_hash", "content_hash"),
+               ("source_page", "page"), ("source_sheet", "sheet"), ("source_cell", "cell"))
+    if any(all(citation.get(field) == item.get(key) for field, key in locator)
+           for item in equity.get("evidence", [])):
+        context["basis"] = basis
+    return contexts
 
 
 def score_accepted_deal(deal, metrics):
@@ -571,8 +691,13 @@ def score_accepted_deal(deal, metrics):
         for path, fact in analysis["facts"].items() if fact["state"] in ACCEPTED
     }
     inputs["_verification"] = copy.deepcopy(metrics.get("_verification") or {})
-    scores = score_deal(inputs, math_checks=run_math_checks(inputs))
+    scores = score_deal(
+        inputs,
+        math_checks=run_math_checks(inputs, contexts=math_check_contexts(metrics, analysis["facts"])),
+        schedule_input=schedule_score_input(analysis["return_schedule"]),
+    )
     scores["input_policy"] = "accepted-facts-v1"
+    scores["math_policy"] = MATH_CHECK_POLICY
     scores["analysis_input_hash"] = analysis["input_hash"]
     complete = scores["coverage"]["supported_categories"] == scores["coverage"]["total_categories"]
     can_score = complete and not analysis["questions"] and scores["data_quality"]["math_summary"]["fail"] == 0

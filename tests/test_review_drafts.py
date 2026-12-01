@@ -183,6 +183,8 @@ async def test_pdf_cost_outflow_does_not_gain_workbook_magnitude_treatment(clien
 @pytest.mark.parametrize("page_source,quote,value,path,valid", [
     ("ocr_image", "Preconstruction soft costs (2,345.678)", 2345678, "construction_costs.preconstruction_soft_costs", True),
     ("ocr", "Financing expenses (7.654,321)", 7654321, "construction_costs.financing_costs", True),
+    ("text", "Interim Net Operating Income -$123,456", -123456, "construction_costs.interim_noi_adjustment", True),
+    ("text", "Interim Net Operating Income -$123,456", 123456, "construction_costs.interim_noi_adjustment", False),
     ("text", "Preconstruction soft costs (2,345.678)", 2345678, "construction_costs.preconstruction_soft_costs", False),
     ("other_page", "Preconstruction soft costs (2,345.678)", 2345678, "construction_costs.preconstruction_soft_costs", False),
     ("ocr_image", "Preconstruction soft costs (2,345.678)", 2345679, "construction_costs.preconstruction_soft_costs", False),
@@ -233,7 +235,10 @@ async def test_pdf_ocr_cost_grouping_requires_current_ocr_page_and_exact_integer
         async with async_session() as db:
             evidence = (await db.get(Deal, deal_id)).metrics["_provenance"][path]
             assert evidence["source_excerpt"] == quote
-            assert "OCR currency grouping" in evidence["source_value_note"]
+            if page_source.startswith("ocr"):
+                assert "OCR currency grouping" in evidence["source_value_note"]
+            else:
+                assert "source_value_note" not in evidence
         fact = (await client.get(f"/api/deals/{deal_id}")).json()["analysis"]["facts"][path]
         assert fact["value"] == value and fact["state"] == "checked"
 
@@ -410,7 +415,6 @@ async def make_due(deal_id):
 
 
 async def test_openai_upload_reviews_once_and_never_falls_back_to_anthropic(client, monkeypatch):
-    from app.routers import deal_uploads
     from app.services import credit_review_job
     from app.services.review_drafts import ReviewResult
     from app.services.review_jobs import process_one_job
@@ -418,7 +422,7 @@ async def test_openai_upload_reviews_once_and_never_falls_back_to_anthropic(clie
     monkeypatch.setenv("PAID_REVIEW_ENABLED", "0")
     monkeypatch.setenv("DEAL_REVIEW_PROVIDER", "openai")
     monkeypatch.setenv("OPENAI_API_KEY", "fake-project-key")
-    monkeypatch.setattr(deal_uploads, "AUTO_REVIEW_AFTER_UPLOAD", True)
+    monkeypatch.setenv("DEAL_REVIEW_AUTO_AFTER_UPLOAD", "1")
     calls = []
 
     async def fake_provider(packet):
@@ -563,7 +567,7 @@ async def test_cited_finding_and_decision_survive_unrelated_upload_but_flag_new_
             "source_doc_id": source["id"], "source_sheet": "CSV", "source_cell": "B2",
             "source_excerpt": next(line for line in source["text"].splitlines() if "B2=" in line),
         })
-    finding = {"kind": "conflict", "title": "Minimum commitment differs",
+    finding = {"kind": "conflict", "title": "Minimum commitment differs", "related_paths": [PATH],
                "detail": "The two source files state different minimum commitments.", "citations": citations}
     payload = {"package_id": packet["package_id"], "facts": [], "findings": [finding]}
     wrong = {**finding, "citations": [{**citations[0], "source_excerpt": "Minimum commitment invented quote"}, citations[1]]}
@@ -587,6 +591,7 @@ async def test_cited_finding_and_decision_survive_unrelated_upload_but_flag_new_
     assert saved.json()["findings_applied"] == 1
     detail = (await client.get(deal_url)).json()
     assert detail["analysis"]["findings"][0]["status"] == "current"
+    assert detail["analysis"]["findings"][0]["related_paths"] == [PATH]
     assert detail["analysis"]["facts"][PATH]["value"] is None
     pending_pack = await packet_for(client, base)
     pending = await client.post(base + "/draft", json={
@@ -692,3 +697,76 @@ async def test_draft_reconciles_funding_before_any_values_are_saved(client):
     [warning] = saved.json()["draft"]["reconciliation_warnings"]
     assert warning["key"] == "funding" and "50,000" in warning["detail"]
     assert (await client.get(deal_url)).json()["analysis"]["facts"]["deal_structure.total_project_cost"]["value"] is None
+
+
+async def test_preview_uses_current_selections_and_matches_saved_readiness(client):
+    created = await client.post("/api/deals", json={"project_name": "Synthetic approval preview"})
+    deal_url = f"/api/deals/{created.json()['id']}"
+    upload = await client.post(deal_url + "/documents/upload", files={
+        "file": ("preview.csv", b"Line,Amount\nTotal cost,500000\nEquity,100000\n"
+                 b"Construction loan commitment,350000\nConstruction loan commitment,400000\n"
+                 b"Primary strategy,hold\nClass A net cash on cash Year 1,8\n", "text/csv"),
+    })
+    assert upload.status_code == 200, upload.text
+    base = deal_url + "/review"
+    packet = await packet_for(client, base)
+    source = packet["sources"][0]
+    debt_path = "deal_structure.debt_amount"
+    return_path = "target_returns.hold_scenario.cash_on_cash_return"
+    facts = []
+    for row, path, value, context in [
+        (2, "deal_structure.total_project_cost", 500000, {"currency": "USD"}),
+        (3, "deal_structure.total_equity_required", 100000, {"currency": "USD"}),
+        (4, debt_path, 350000, {"debt_phase": "construction", "basis": "Construction loan commitment", "currency": "USD"}),
+        (5, debt_path, 400000, {"debt_phase": "construction", "basis": "Construction loan commitment", "currency": "USD"}),
+        (6, "target_returns.primary_strategy", "hold", {}),
+        (7, return_path, 8, {"scenario": "hold", "investor_class": "Class A", "basis": "net", "period": "Year 1"}),
+    ]:
+        cell = f"B{row}"
+        excerpt = next(line for line in source["text"].splitlines() if cell + "=" in line)
+        facts.append({"path": path, "value": value, "source_doc_id": source["id"], "source_sheet": "CSV",
+                      "source_cell": cell, "source_excerpt": excerpt, **context})
+    imported = await client.post(base + "/draft", json={"package_id": packet["package_id"], "facts": facts})
+    assert imported.status_code == 200, imported.text
+    view = imported.json()
+    before = (await client.get(deal_url)).json()
+    choices = {row["value"]: row["candidate_id"] for row in view["draft"]["rows"] if row.get("candidate_id")}
+    selection = {"draft_id": view["draft"]["id"], "expected_revision": view["revision"],
+                 "paths": [fact["path"] for fact in facts if fact["path"] != debt_path]}
+
+    unbalanced = await client.post(base + "/preview", json={**selection, "candidate_ids": [choices[350000]]})
+    assert unbalanced.status_code == 200, unbalanced.text
+    funding = next(row for row in unbalanced.json()["checks"] if row["key"] == "funding")
+    assert funding["before"]["status"] == "incomplete"
+    assert funding["after"]["status"] == "attention" and "50,000" in funding["after"]["detail"]
+
+    balanced_selection = {**selection, "candidate_ids": [choices[400000]]}
+    balanced = await client.post(base + "/preview", json=balanced_selection)
+    assert balanced.status_code == 200, balanced.text
+    assert balanced.headers["cache-control"] == "private, no-store"
+    preview = balanced.json()
+    assert preview["draft_id"] == selection["draft_id"] and preview["revision"] == selection["expected_revision"]
+    checks = {row["key"]: row["after"] for row in preview["checks"]}
+    assert set(checks) == {"funding", "budget", "returns"}
+    assert checks["funding"]["status"] == checks["returns"]["status"] == "checked"
+    [returned] = preview["returns"]
+    assert returned["key"] == "cash_on_cash" and returned["before"] == {"value": None, "context": ""}
+    assert returned["after"]["value"] == 8
+    assert "Investor class: Class A" in returned["after"]["context"]
+    assert "Period: Year 1" in returned["after"]["context"]
+    assert (await client.post(base + "/preview", json={**balanced_selection, "expected_revision": view["revision"] - 1})).status_code == 409
+    assert (await client.post(base + "/preview", json={**balanced_selection, "draft_id": "0" * 64})).status_code == 409
+    assert (await client.post(base + "/preview", json={**selection, "candidate_ids": list(choices.values())})).status_code == 422
+
+    unchanged = (await client.get(deal_url)).json()
+    assert unchanged["metrics"] == before["metrics"] and unchanged["revision"] == before["revision"]
+    assert unchanged["analysis"]["version"] == before["analysis"]["version"]
+    pending = (await client.get(base + "/draft")).json()
+    assert pending["revision"] == view["revision"] and pending["draft"]["id"] == view["draft"]["id"]
+
+    applied = await client.post(base + "/approve", json=balanced_selection)
+    assert applied.status_code == 200, applied.text
+    saved = (await client.get(deal_url)).json()["analysis"]
+    assert saved["returns"]["cash_on_cash"] == returned["after"]["value"]
+    assert {check["key"]: {"status": check["status"], "detail": check["detail"]}
+            for check in saved["readiness"]["checks"] if check["key"] in checks} == checks

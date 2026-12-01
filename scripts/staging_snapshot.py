@@ -6,6 +6,7 @@ provider calls, environment secrets, migrations or writes to the source DB.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -34,13 +35,16 @@ def create_snapshot(database, uploads, destination):
     copied_uploads = destination / "uploads"
     copied_uploads.mkdir(mode=0o700)
     original = destination / "original.db"
-    with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as source:
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as source:
         source.execute("PRAGMA query_only=ON")
-        with sqlite3.connect(original) as target:
+        with closing(sqlite3.connect(original)) as target:
             source.backup(target)
+            # Make the scratch backup portable before hashing or copying it.
+            if target.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+                raise ValueError("The snapshot database could not be made self-contained.")
     manifest = {"format": 1, "created_at": datetime.now(timezone.utc).isoformat(),
                 "database_sha256": sha256(original), "documents": [], "complete": False}
-    with sqlite3.connect(original) as backup:
+    with closing(sqlite3.connect(original.as_uri() + "?mode=ro", uri=True)) as backup:
         backup.row_factory = sqlite3.Row
         if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError("Snapshot database integrity check failed.")
@@ -63,7 +67,7 @@ def create_snapshot(database, uploads, destination):
                                       "file": str(target_file.relative_to(destination)), "sha256": digest})
     working = destination / "deal_analyzer.db"
     shutil.copyfile(original, working)
-    with sqlite3.connect(working) as copy_db:
+    with closing(sqlite3.connect(working)) as copy_db, copy_db:
         for item in manifest["documents"]:
             copy_db.execute("UPDATE deal_documents SET file_path=? WHERE id=?", (str(destination / item["file"]), item["id"]))
         tables = {r[0] for r in copy_db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
