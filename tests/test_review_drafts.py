@@ -183,6 +183,8 @@ async def test_pdf_cost_outflow_does_not_gain_workbook_magnitude_treatment(clien
 @pytest.mark.parametrize("page_source,quote,value,path,valid", [
     ("ocr_image", "Preconstruction soft costs (2,345.678)", 2345678, "construction_costs.preconstruction_soft_costs", True),
     ("ocr", "Financing expenses (7.654,321)", 7654321, "construction_costs.financing_costs", True),
+    ("text", "Interim Net Operating Income -$123,456", -123456, "construction_costs.interim_noi_adjustment", True),
+    ("text", "Interim Net Operating Income -$123,456", 123456, "construction_costs.interim_noi_adjustment", False),
     ("text", "Preconstruction soft costs (2,345.678)", 2345678, "construction_costs.preconstruction_soft_costs", False),
     ("other_page", "Preconstruction soft costs (2,345.678)", 2345678, "construction_costs.preconstruction_soft_costs", False),
     ("ocr_image", "Preconstruction soft costs (2,345.678)", 2345679, "construction_costs.preconstruction_soft_costs", False),
@@ -233,7 +235,10 @@ async def test_pdf_ocr_cost_grouping_requires_current_ocr_page_and_exact_integer
         async with async_session() as db:
             evidence = (await db.get(Deal, deal_id)).metrics["_provenance"][path]
             assert evidence["source_excerpt"] == quote
-            assert "OCR currency grouping" in evidence["source_value_note"]
+            if page_source.startswith("ocr"):
+                assert "OCR currency grouping" in evidence["source_value_note"]
+            else:
+                assert "source_value_note" not in evidence
         fact = (await client.get(f"/api/deals/{deal_id}")).json()["analysis"]["facts"][path]
         assert fact["value"] == value and fact["state"] == "checked"
 
@@ -562,7 +567,7 @@ async def test_cited_finding_and_decision_survive_unrelated_upload_but_flag_new_
             "source_doc_id": source["id"], "source_sheet": "CSV", "source_cell": "B2",
             "source_excerpt": next(line for line in source["text"].splitlines() if "B2=" in line),
         })
-    finding = {"kind": "conflict", "title": "Minimum commitment differs",
+    finding = {"kind": "conflict", "title": "Minimum commitment differs", "related_paths": [PATH],
                "detail": "The two source files state different minimum commitments.", "citations": citations}
     payload = {"package_id": packet["package_id"], "facts": [], "findings": [finding]}
     wrong = {**finding, "citations": [{**citations[0], "source_excerpt": "Minimum commitment invented quote"}, citations[1]]}
@@ -586,6 +591,7 @@ async def test_cited_finding_and_decision_survive_unrelated_upload_but_flag_new_
     assert saved.json()["findings_applied"] == 1
     detail = (await client.get(deal_url)).json()
     assert detail["analysis"]["findings"][0]["status"] == "current"
+    assert detail["analysis"]["findings"][0]["related_paths"] == [PATH]
     assert detail["analysis"]["facts"][PATH]["value"] is None
     pending_pack = await packet_for(client, base)
     pending = await client.post(base + "/draft", json={

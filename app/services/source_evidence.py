@@ -101,6 +101,7 @@ def numeric_quote_error(value, citation, *, allow_workbook_ratio=True):
     quote = str(citation.get("source_excerpt") or "")
     # Exclude cell addresses so e.g. row 13 cannot substantiate a 13% return.
     quote = re.sub(r"\b[A-Z]{1,3}\$?\d+\s*=", "=", quote, flags=re.I)
+    quote = re.sub(r"[-−]\s*\$\s*(?=\d)", "-", quote)
     workbook = allow_workbook_ratio and bool(citation.get("source_sheet"))
     for match in re.finditer(r"(?<![\w.])(-?\d[\d,]*(?:\.\d+)?)\s*(%|million|billion|mm|[mk])?(?![a-z])", quote, re.I):
         raw, suffix = match.groups()

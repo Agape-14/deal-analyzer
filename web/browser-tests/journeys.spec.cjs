@@ -467,6 +467,7 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     const result = { package_id: packet.package_id, facts, findings: [{
       kind: 'conflict', title: 'Stabilized NOI differs',
       detail: 'The memo and the workbook report different stabilized NOI for the same fiscal year.',
+      related_paths: ['underwriting_checks.dscr'],
       citations: [pdfCitation(memoNoiQuote, 1), {
         source_doc_id: model.id, source_sheet: 'Funding and Operations', source_cell: 'B7', source_excerpt: modelNoiQuote,
       }],
@@ -555,6 +556,10 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     await expect(summary.getByText('148', { exact: true })).toBeVisible();
     await expect(summary.getByRole('heading', { name: 'Construction costs', exact: true })).toBeVisible();
     await expect(summary.getByRole('heading', { name: 'Score breakdown', exact: true })).toBeVisible();
+    await expect(summary.getByText('Any one complete criterion can start this score.').first()).toBeVisible();
+    const coverageRatio = summary.getByRole('listitem').filter({ hasText: 'Debt service coverage ratio' });
+    await expect(coverageRatio.getByText('Modeled NOI and annual debt service on the same period and loan basis.')).toBeVisible();
+    await expect(coverageRatio.getByRole('button', { name: 'pilot-offering.pdf · page 1', exact: true })).toBeVisible();
     const commitment = summary.getByRole('listitem').filter({ hasText: commitmentLabel });
     await expect(commitment.getByText('$19,800,000', { exact: true })).toBeVisible();
     await expect(commitment.getByRole('button', { name: 'pilot-underwriting.xlsx · Funding and Operations B5', exact: true })).toBeVisible();

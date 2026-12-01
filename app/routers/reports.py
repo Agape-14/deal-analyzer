@@ -200,6 +200,17 @@ async def deal_pdf_report(deal_id: int, db: AsyncSession = Depends(get_db)):
             c = scores.get(cat) or {}
             if c.get("notes"):
                 story.append(Paragraph(f"<b>{cat.title()}:</b> {escape(str(c['notes']))}", styles["Small"]))
+        calculation = (scores.get("returns") or {}).get("schedule_calculation")
+        if calculation:
+            story.append(Paragraph(
+                f"<b>Calculated schedule median:</b> {_fmt_pct(calculation['value'])}. "
+                "Each included source-quoted annual operating rate receives equal weight. "
+                "Quoted zero years count; unavailable years and one-off sale or refinance distributions are omitted.",
+                styles["Small"],
+            ))
+            for detail in (calculation.get("assumptions"), source_reference(calculation.get("evidence"))):
+                if detail:
+                    story.append(Paragraph(escape(detail), styles["Small"]))
     else:
         story.append(Paragraph("No scores computed yet.", styles["Small"]))
 

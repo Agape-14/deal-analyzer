@@ -13,6 +13,11 @@ BUDGET_TOTAL = "construction_costs.total_project_cost"
 EQUITY = "deal_structure.total_equity_required"
 DEBT = "deal_structure.debt_amount"
 CONSTRUCTION_LOAN = "deal_structure.construction_loan_amount"
+FINANCING_COSTS = "construction_costs.financing_costs"
+DEVELOPMENT_COST = "construction_costs.development_cost_before_financing"
+BUDGET_ADJUSTMENTS = (
+    "construction_costs.land_and_design_carry_costs", "construction_costs.interim_noi_adjustment",
+)
 COSTS = (
     "construction_costs.land_cost_total", "construction_costs.hard_costs_total",
     "construction_costs.soft_costs_total", "construction_costs.financing_costs",
@@ -43,7 +48,7 @@ def _result(key, label, status, detail, paths=()):
 def _accepted_number(facts, path):
     fact = facts.get(path) or {}
     value = fact.get("value")
-    if fact.get("state") in ACCEPTED_STATES and isinstance(value, (int, float)) and math.isfinite(value):
+    if fact.get("state") in ACCEPTED_STATES and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
         return value
     return None
 
@@ -121,8 +126,41 @@ def _funding_check(facts, financing):
         return _result("funding", label, "incomplete",
                        detail, excluded)
     cost = TOTAL if _accepted_number(facts, TOTAL) is not None else BUDGET_TOTAL
-    return _reconcile(facts, "funding", label, (debt_path or DEBT, EQUITY), cost,
-                      "Debt plus equity differs from project cost by {difference:,.0f}. Check for another funding source or use.")
+    result = _reconcile(facts, "funding", label, (debt_path or DEBT, EQUITY), cost,
+                        "Debt plus equity differs from project cost by {difference:,.0f}. Check for another funding source or use.")
+    if result["status"] == "attention" and debt_path and (facts.get(DEVELOPMENT_COST) or {}).get("value") is not None:
+        return _pre_financing_funding_check(facts, financing, debt_path, cost)
+    return result
+
+
+def _pre_financing_funding_check(facts, financing, debt_path, total_path):
+    """A draw may fund an explicit development subtotal before finance costs."""
+    paths = (debt_path, EQUITY, DEVELOPMENT_COST, FINANCING_COSTS, total_path)
+    values = [_accepted_number(facts, path) for path in paths]
+    if any(value is None for value in values):
+        return _result("funding", "Funding", "incomplete", "The funding bridge needs reviewed development and financing costs.",
+                       [path for path, value in zip(paths, values) if value is None])
+    if _different_context(facts, paths):
+        return _result("funding", "Funding", "attention", "The funding and cost amounts use different phases, periods, or currencies.", paths)
+    draw, equity, development_cost, financing_cost, total = values
+    citations = {_financing_citation(item) for item in facts[debt_path].get("evidence", [])} - {None}
+    current_draw = any(
+        measure.get("kind") == "draw" and measure.get("state") == "checked" and measure.get("amount") == draw
+        and any(_financing_citation(item) in citations for item in measure.get("evidence", []))
+        for measure in financing.get("measures", [])
+    )
+    if not current_draw:
+        return _result("funding", "Funding", "incomplete", "Match the construction funding amount to a reviewed draw source.", (debt_path,))
+    budget = _budget_check(facts)
+    if budget["status"] != "checked":
+        return _result("funding", "Funding", budget["status"], "Reconcile the reviewed construction budget before completing the funding bridge.", budget["paths"])
+    if abs(total - financing_cost - development_cost) > 1:
+        return _result("funding", "Funding", "attention", "The reviewed development subtotal plus financing costs differs from total project cost.", paths)
+    if abs(draw + equity - development_cost) > 1:
+        return _result("funding", "Funding", "attention", "The construction draw plus equity differs from the reviewed development subtotal.", paths)
+    return _result("funding", "Funding", "checked",
+                   "The reviewed construction draw plus equity reconciles to development cost before financing. Adding financing costs reconciles to total project cost within one currency unit.",
+                   paths)
 
 
 def _budget_check(facts):
@@ -137,6 +175,7 @@ def _budget_check(facts):
     # Some source budgets use phases in place of aggregate hard and soft costs.
     # Keep each complete breakdown independent so a subtotal cannot be counted twice.
     components = DETAILED_COSTS if all(_accepted_number(facts, path) is not None for path in DETAILED_COSTS) else COSTS
+    components += tuple(path for path in BUDGET_ADJUSTMENTS if (facts.get(path) or {}).get("value") is not None)
     return _reconcile(facts, "budget", label, components, total_path,
                       "The budget components differ from the total by {difference:,.0f}. Check for other costs or overlapping subtotals.")
 

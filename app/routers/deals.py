@@ -677,6 +677,13 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
         basis = (scores_by_deal[deal.id]["comparison_basis"].get(category) or {}).get("inputs") or []
         return ", ".join(basis) or None
 
+    def schedule_calculation(deal):
+        return (scores_by_deal[deal.id].get("returns") or {}).get("schedule_calculation") or {}
+
+    def schedule_score_context(deal):
+        context = schedule_calculation(deal).get("identity") or {}
+        return " · ".join(context.get(key) or "" for key in ("investor_class", "basis", "period")) if context else None
+
     # Define metric rows by section
     sections = [
         ("SCORES", [
@@ -684,6 +691,9 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
                 (label, lambda d, category=category: score_value(d, category)),
                 (f"{label} basis", lambda d, category=category: score_basis(d, category)),
             )
+        ] + [
+            ("Returns schedule median (%)", lambda d: schedule_calculation(d).get("value")),
+            ("Returns schedule context", schedule_score_context),
         ]),
         ("DEAL STRUCTURE", [
             ("Investment Class", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("investment_class")),
@@ -781,7 +791,8 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
                 else:
                     cell.alignment = Alignment(horizontal="center")
                 if isinstance(val, (int, float)):
-                    if section_name == "TARGET RETURNS" and metric_name in percent_return_labels:
+                    if (section_name == "TARGET RETURNS" and metric_name in percent_return_labels
+                            or metric_name == "Returns schedule median (%)"):
                         cell.number_format = _PERCENTAGE_POINT_FORMAT
                     values.append((col_idx, val))
 
@@ -799,11 +810,24 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
         row += 1  # Space between sections
 
     projections = []
+    schedule_calculations = []
     debt_measures = []
     sale_returns = []
     cash_flow_checks = []
     for deal in deals:
         analysis = analyses[deal.id]
+        calculation = schedule_calculation(deal)
+        if calculation:
+            context = calculation["identity"]
+            schedule_calculations.append((
+                deal.project_name, calculation["value"], calculation["formula"],
+                context["investor_class"], context["basis"], context["period"],
+                ", ".join(map(str, calculation["included_years"])),
+                ", ".join(map(str, calculation["unavailable_years"])) or "None",
+                ", ".join(map(str, calculation["excluded_one_off_years"])) or "None",
+                "Quoted zero years participate equally; unavailable periods and one-off distributions are omitted.",
+                calculation.get("assumptions"), source_reference(calculation.get("evidence")),
+            ))
         for fact in optional_sale_returns(analysis):
             sale_returns.append((deal.project_name, fact["label"], fact["value"], fact["identity"]["unit"],
                                  return_context(fact), return_evidence(fact)))
@@ -841,6 +865,11 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
         _write_comparison_sheet(wb.create_sheet("Return Projections"), (
             "Deal", "Year", "Annual cash-on-cash (%)", "Context", "Year note", "Assumptions", "Source",
         ), projections, (28, 9, 26, 56, 38, 56, 38), percent_column=3)
+    if schedule_calculations:
+        _write_comparison_sheet(wb.create_sheet("Return Score Calculation"), (
+            "Deal", "Schedule median (%)", "Calculation", "Investor class", "Equity basis", "Periods",
+            "Included years", "Unavailable years omitted", "One-off years omitted", "Method notes", "Assumptions", "Source",
+        ), schedule_calculations, (28, 24, 66, 28, 70, 60, 20, 28, 28, 74, 56, 40), percent_column=2)
     if debt_measures:
         _write_comparison_sheet(wb.create_sheet("Construction Financing"), (
             "Deal", "Metric", "Amount", "Currency", "Note", "Source",

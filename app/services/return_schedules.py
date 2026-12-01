@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import math
 import re
+from statistics import median
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.services.source_evidence import fresh_audit_evidence, normalized_text
 
 SCHEDULE_KEY = "_return_schedule"
+SCHEDULE_SCORE_PATH = "target_returns.hold_scenario.schedule_median_cash_on_cash"
+SCHEDULE_SCORE_POLICY = "annual-operating-cash-on-cash-median-v1"
 _YEAR = re.compile(r"\byear[\s\-–—]*0*(\d+)\b", re.I)
 _PERCENT = re.compile(r"(?<![\d.])([+-]?\d+(?:\.\d+)?)\s*%")
 _UNAVAILABLE = re.compile(r"(?<!\w)(?:n/?a|not available|not applicable)(?!\w)", re.I)
+_ONE_OFF = re.compile(r"\b(?:sale|refinanc(?:e|ing)|refi|cash[ -]out|liquidation|exit proceeds)\b", re.I)
 
 
 class ReturnScheduleRow(BaseModel):
@@ -77,6 +81,10 @@ def _value_matches_quote(row: ReturnScheduleRow):
     if value is None:
         matches = bool(_UNAVAILABLE.search(quote))
     else:
+        unavailable = _UNAVAILABLE.search(quote)
+        first_percent = _PERCENT.search(quote)
+        if unavailable and (first_percent is None or unavailable.start() < first_percent.start()):
+            raise ValueError(f"Year {row.year}: the annual return is unavailable before the neighboring percentages.")
         candidates = [float(number) for number in _PERCENT.findall(quote)]
         if row.source_cell and re.fullmatch(r"[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?", quote):
             candidates.append(float(quote) * 100)
@@ -127,3 +135,62 @@ def project_return_schedule(metrics, documents):
     if issue:
         return None
     return {**schedule.model_dump(exclude={"source_doc_id", "source_page", "source_sheet"}), "evidence": evidence}
+
+
+def schedule_score_input(schedule):
+    """Summarize a projected current schedule without creating a sponsor claim.
+
+    The caller first applies project_return_schedule and investor-class selection.
+    Each published annual rate has equal weight. Quoted zero years participate;
+    unavailable periods and rows that include sale/refinance proceeds do not.
+    """
+    if not isinstance(schedule, dict) or not schedule.get("evidence"):
+        return None
+    context = {key: schedule.get(key) for key in ("investor_class", "equity_basis", "period_basis")}
+    if any(not isinstance(value, str) or value.strip().casefold() in {"", "unknown", "unspecified", "n/a"}
+           for value in context.values()):
+        return None
+    try:
+        rows = [ReturnScheduleRow.model_validate(row) for row in schedule.get("rows") or []]
+        for row in rows:
+            _value_matches_quote(row)
+    except (ValidationError, ValueError):
+        return None
+    years = [row.year for row in rows]
+    if not rows or years != sorted(set(years)):
+        return None
+
+    included, unavailable, one_off = [], [], []
+    for row in rows:
+        if row.cash_on_cash_pct is None:
+            unavailable.append(row.year)
+        elif _ONE_OFF.search(row.note + " " + row.source_excerpt):
+            one_off.append(row.year)
+        else:
+            included.append(row)
+    if not included:
+        return None
+    included_years = [row.year for row in included]
+    periods = ", ".join(str(year) for year in included_years)
+    value = float(median(row.cash_on_cash_pct for row in included))
+    basis = "Median of source-quoted annual operating cash-on-cash rates; " + context["equity_basis"].strip()
+    period = "Years " + periods + " · " + context["period_basis"].strip()
+    return {
+        "path": SCHEDULE_SCORE_PATH,
+        "label": "Median annual cash-on-cash from the reviewed schedule",
+        "value": value,
+        "state": "calculated",
+        "identity": {
+            "metric": "cash_on_cash", "unit": "percent", "scenario": "hold",
+            "investor_class": context["investor_class"].strip(), "basis": basis,
+            "period": period, "debt_phase": "unspecified", "currency": "unspecified",
+        },
+        "evidence": schedule["evidence"],
+        "dependencies": [SCHEDULE_KEY],
+        "formula": "Median of the source-quoted annual operating cash-on-cash percentages",
+        "method": SCHEDULE_SCORE_POLICY,
+        "included_years": included_years,
+        "unavailable_years": unavailable,
+        "excluded_one_off_years": one_off,
+        "assumptions": schedule.get("assumptions") or "",
+    }

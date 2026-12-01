@@ -8,7 +8,7 @@ internal consistency. Catches errors that AI verification might miss.
 import re
 
 
-MATH_CHECK_POLICY = "source-basis-v1"
+MATH_CHECK_POLICY = "construction-adjustments-v2"
 TOTAL_EQUITY_PATH = "deal_structure.total_equity_required"
 BUDGET_TOTAL_PATH = "construction_costs.total_project_cost"
 PROJECT_COST_PATH = "deal_structure.total_project_cost"
@@ -426,9 +426,13 @@ def run_math_checks(metrics: dict, *, contexts=None) -> list[dict]:
     cc_land = _n(cc.get('land_cost_total'))
     cc_soft = _n(cc.get('soft_costs_total'))
     cc_contingency = _n(cc.get('contingency_total'))
-    cc_financing = _n(cc.get('financing_costs_total'))
+    cc_financing = _n(cc.get('financing_costs'))
+    if cc_financing is None:
+        cc_financing = _n(cc.get('financing_costs_total'))
     cc_dev_fee = _n(cc.get('developer_fee_total'))
     cc_reserves = _n(cc.get('reserves_total'))
+    cc_carry = _n(cc.get('land_and_design_carry_costs'))
+    cc_interim_noi = _n(cc.get('interim_noi_adjustment'))
 
     # Per-unit cross-checks
     if units and units > 0:
@@ -453,7 +457,8 @@ def run_math_checks(metrics: dict, *, contexts=None) -> list[dict]:
                 })
 
     # Sum of cost components vs total project cost
-    components = [c for c in [cc_hard, cc_land, cc_soft, cc_contingency, cc_financing, cc_dev_fee, cc_reserves] if c]
+    components = [c for c in [cc_hard, cc_land, cc_soft, cc_contingency, cc_financing, cc_dev_fee, cc_reserves,
+                              cc_carry, cc_interim_noi] if c]
     if len(components) >= 3 and (cc_total or total_cost):
         comp_sum = sum(components)
         ref_total = cc_total or total_cost
@@ -466,12 +471,28 @@ def run_math_checks(metrics: dict, *, contexts=None) -> list[dict]:
         if cc_financing: parts.append(f'Financing {_fmt_dollar(cc_financing)}')
         if cc_dev_fee: parts.append(f'Dev Fee {_fmt_dollar(cc_dev_fee)}')
         if cc_reserves: parts.append(f'Reserves {_fmt_dollar(cc_reserves)}')
+        if cc_carry is not None: parts.append(f'Land and design carry {_fmt_dollar(cc_carry)}')
+        if cc_interim_noi is not None: parts.append(f'Interim NOI adjustment {_fmt_dollar(cc_interim_noi)}')
+        scoped_paths = [f'construction_costs.{key}' for key, value in (
+            ('hard_costs_total', cc_hard), ('land_cost_total', cc_land), ('soft_costs_total', cc_soft),
+            ('contingency_total', cc_contingency),
+            ('financing_costs' if cc.get('financing_costs') is not None else 'financing_costs_total', cc_financing),
+            ('developer_fee_total', cc_dev_fee), ('reserves_total', cc_reserves),
+            ('land_and_design_carry_costs', cc_carry), ('interim_noi_adjustment', cc_interim_noi),
+        ) if value is not None]
+        scoped_paths.append(BUDGET_TOTAL_PATH if cc_total is not None else PROJECT_COST_PATH)
+        adjustment_scope_differs = (cc_carry is not None or cc_interim_noi is not None) and _scopes_disagree(contexts, scoped_paths)
+        status = 'pass' if diff_pct < 5 else ('warn' if diff_pct < 15 else 'fail')
+        difference = f'{diff_pct:.1f}% off ({_fmt_dollar(ref_total - comp_sum)} unaccounted)' if diff_pct > 1 else 'match'
+        if adjustment_scope_differs:
+            status = 'warn' if status == 'pass' else status
+            difference = 'The budget adjustments and costs use different source scopes. ' + difference
         results.append({
             'check': 'Cost Components ≈ Total Project Cost',
-            'status': 'pass' if diff_pct < 5 else ('warn' if diff_pct < 15 else 'fail'),
+            'status': status,
             'expected': _fmt_dollar(ref_total),
             'actual': _fmt_dollar(comp_sum),
-            'difference': f'{diff_pct:.1f}% off ({_fmt_dollar(ref_total - comp_sum)} unaccounted)' if diff_pct > 1 else 'match',
+            'difference': difference,
             'formula': ' + '.join(parts) + f' = {_fmt_dollar(comp_sum)}',
         })
 

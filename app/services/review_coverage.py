@@ -57,8 +57,12 @@ def build_review_coverage(metrics, facts, accepted, returns, schedule, documents
                    project_missing, "Review the source for project area, design, mix or timing."))
 
     totals = accepted_paths & {"deal_structure.total_project_cost", "construction_costs.total_project_cost"}
+    # This source subtotal describes a funding basis; it is not another cost
+    # component or a required replacement for the full project cost.
+    subtotals = accepted_paths & {"construction_costs.development_cost_before_financing"}
     components = {path for path in accepted_paths if path.startswith("construction_costs.")
                   and path != "construction_costs.total_project_cost"
+                  and path not in subtotals
                   and not path.endswith(("_per_unit", "_per_sqft"))}
     components |= accepted_paths & {"financial_projections.hard_costs", "financial_projections.soft_costs",
                                     "financial_projections.land_cost", "financial_projections.contingency"}
@@ -75,7 +79,7 @@ def build_review_coverage(metrics, facts, accepted, returns, schedule, documents
     budget_reported = {path for path in reported_paths if path.startswith("construction_costs.")
                        or path in {"financial_projections.hard_costs", "financial_projections.soft_costs",
                                    "financial_projections.land_cost", "financial_projections.contingency"}}
-    groups.append(("construction_budget", totals | components, budget_reported, budget_missing,
+    groups.append(("construction_budget", totals | subtotals | components, budget_reported, budget_missing,
                    "Review the source budget and its available cost components."))
 
     primary = {returns[key + "_path"] for key in ("target_irr", "target_equity_multiple", "cash_on_cash")

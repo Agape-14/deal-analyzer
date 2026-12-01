@@ -39,6 +39,7 @@ class SourceFinding(BaseModel):
     title: str = Field(min_length=5, max_length=100)
     detail: str = Field(min_length=12, max_length=800)
     citations: list[FindingCitation] = Field(min_length=1, max_length=4)
+    related_paths: list[str] = Field(default_factory=list, max_length=4)
 
     @model_validator(mode="after")
     def distinct_evidence(self):
@@ -58,6 +59,7 @@ def findings_output_schema():
     }
     item = {
         "kind": {"type": "string", "enum": list(FINDING_KINDS)}, "title": string, "detail": string,
+        "related_paths": {"type": "array", "items": string},
         "citations": {"type": "array", "items": {
             "type": "object", "additionalProperties": False, "properties": record, "required": list(record),
         }},
@@ -78,7 +80,7 @@ def _named_versions(active, names):
 
 
 def finding_rows(proposals, docs, manifest):
-    from app.services.analysis import digest, evidence_for
+    from app.services.analysis import REGISTRY, digest, evidence_for
     from app.services.document_versions import review_documents
 
     active = _active(manifest)
@@ -88,6 +90,8 @@ def finding_rows(proposals, docs, manifest):
     rows = []
     for finding, key in zip(proposals, ids):
         issue = "Review this finding once per draft." if counts[key] > 1 else ""
+        if any(path not in REGISTRY for path in finding.related_paths):
+            issue = issue or "Link the finding to a recognized deal field."
         evidence = []
         for source in finding.citations:
             citation, error = fresh_audit_evidence(source.model_dump(), sources, active)
@@ -95,8 +99,11 @@ def finding_rows(proposals, docs, manifest):
             issue = issue or error or locator_error
             evidence.extend(items)
         names = {item["document_name"].casefold() for item in evidence}
-        rows.append({"id": key, "kind": finding.kind, "title": finding.title, "detail": finding.detail,
-                     "evidence": evidence, "source_versions": _named_versions(active, names), "issue": issue})
+        row = {"id": key, "kind": finding.kind, "title": finding.title, "detail": finding.detail,
+               "evidence": evidence, "source_versions": _named_versions(active, names), "issue": issue}
+        if finding.related_paths:
+            row["related_paths"] = list(dict.fromkeys(finding.related_paths))
+        rows.append(row)
     return rows
 
 

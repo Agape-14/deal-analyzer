@@ -50,6 +50,7 @@ export function ReturnSchedulePanel({ deal }: { deal: DealDetail }) {
   const { isAnalyst, loading } = useCurrentUser();
   const [editing, setEditing] = React.useState(false);
   const schedule = deal.analysis?.return_schedule;
+  const calculation = deal.scores?.returns?.schedule_calculation;
   const sources = deal.documents.filter(doc => doc.has_text && doc.included_in_review !== false
     && (!doc.source_role || doc.source_role === "active"));
   const canEdit = !loading && isAnalyst && !!deal.revision && sources.length > 0
@@ -66,7 +67,17 @@ export function ReturnSchedulePanel({ deal }: { deal: DealDetail }) {
       {editing && canEdit
         ? <ReturnScheduleForm deal={deal} sources={sources} onCancel={() => setEditing(false)} />
         : schedule
-          ? <ReturnScheduleTable schedule={schedule} />
+          ? <>
+            {calculation && <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3 text-sm">
+              <p className="font-medium">Calculated schedule median: {calculation.value}%</p>
+              <p className="text-muted-foreground">The returns score uses the median of the source-quoted annual operating cash-on-cash rates. Each included year has equal weight, including quoted zero years.</p>
+              <p>Included years: {calculation.included_years.join(", ")}.</p>
+              {!!calculation.unavailable_years.length && <p>Unavailable years omitted: {calculation.unavailable_years.join(", ")}.</p>}
+              {!!calculation.excluded_one_off_years.length && <p>Years with one-off sale or refinance distributions omitted: {calculation.excluded_one_off_years.join(", ")}.</p>}
+              <p className="text-muted-foreground">Interpret these projected rates using the equity basis and period origin below. The median summarizes the annual rates, rather than adding them into a total return.</p>
+            </div>}
+            <ReturnScheduleTable schedule={schedule} />
+          </>
           : <p className="text-sm text-muted-foreground">Record year-by-year cash-on-cash when the source gives a schedule.</p>}
     </Card>
   );

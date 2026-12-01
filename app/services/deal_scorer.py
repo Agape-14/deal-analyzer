@@ -9,6 +9,9 @@ from app.services.confidence import assess_data_quality
 from app.services.canonical_metrics import canonical_return_summary
 
 
+SCORE_POLICY = "observed-categories-v2"
+
+
 SCORE_INPUT_GROUPS = {
     "market": (("market_location.market_rent_growth",), ("market_location.market_job_growth",),
                ("market_location.market_vacancy_rate",), ("market_location.walk_score",)),
@@ -26,7 +29,7 @@ SCORE_INPUT_GROUPS = {
 }
 
 
-def category_inputs(metrics, category):
+def category_inputs(metrics, category, *, schedule_input=None):
     """Identify the actual inputs used by a category, including paired criteria."""
     groups = SCORE_INPUT_GROUPS.get(category, ())
     if category == "returns":
@@ -34,6 +37,8 @@ def category_inputs(metrics, category):
         strategy = summary["primary_strategy"]
         if strategy == "unknown":
             return [], ["target_returns.primary_strategy"]
+        if strategy in {"hold", "hold_with_sale_option"} and schedule_input is not None:
+            return [schedule_input["path"]], []
         keys = ("cash_on_cash",) if strategy in {"hold", "hold_with_sale_option"} else ("target_irr", "target_equity_multiple", "cash_on_cash")
         fallback = {"cash_on_cash": "target_returns.target_cash_on_cash",
                     "target_irr": "target_returns.target_irr", "target_equity_multiple": "target_returns.target_equity_multiple"}
@@ -76,12 +81,27 @@ def _score_range(value, ranges: list[tuple]) -> int | None:
     return ranges[-1][1] if ranges else 5
 
 
-def score_returns(metrics: dict) -> tuple[int | None, str]:
+def score_returns(metrics: dict, *, schedule_input=None) -> tuple[int | None, str]:
     """Score based on the deal's primary return strategy. Weight: 20%"""
     summary = canonical_return_summary(metrics)
     strategy = summary.get("primary_strategy") or "unknown"
     if strategy == "unknown":
         return None, "Choose the primary strategy before scoring returns."
+    if strategy in {"hold", "hold_with_sale_option"} and schedule_input is not None:
+        score = _score_range(schedule_input["value"], [(12, 10), (10, 9), (8, 7), (6, 5), (4, 3)])
+        context = schedule_input["identity"]
+        notes = [
+            f"Median annual operating cash-on-cash {schedule_input['value']:g}% → {score}/10",
+            f"Investor class: {context['investor_class']}",
+            f"Calculation basis: {context['basis']}",
+            f"Period: {context['period']}",
+            "Quoted zero years are included",
+        ]
+        if schedule_input["unavailable_years"]:
+            notes.append("Unavailable years omitted: " + ", ".join(map(str, schedule_input["unavailable_years"])))
+        if schedule_input["excluded_one_off_years"]:
+            notes.append("Years with one-off sale or refinance proceeds omitted: " + ", ".join(map(str, schedule_input["excluded_one_off_years"])))
+        return score, "; ".join(notes)
     tr = metrics.get("target_returns", {}) or {}
 
     irr = summary.get("target_irr")
@@ -529,9 +549,10 @@ def score_deal(
     *,
     math_checks=None,
     require_verified: bool = True,
+    schedule_input=None,
 ) -> dict:
     """Score a deal across all categories. Returns scores dict."""
-    returns_score, returns_notes = score_returns(metrics)
+    returns_score, returns_notes = score_returns(metrics, schedule_input=schedule_input)
     market_score, market_notes = score_market(metrics)
     structure_score, structure_notes = score_structure(metrics)
     risk_score, risk_notes = score_risk(metrics)
@@ -547,11 +568,13 @@ def score_deal(
     }
     categories = {}
     for category, (score, notes, weight) in category_results.items():
-        supported, missing = category_inputs(metrics, category)
+        supported, missing = category_inputs(metrics, category, schedule_input=schedule_input)
         supported_score = score if supported else None
         categories[category] = {"score": supported_score, "weight": weight, "notes": notes,
                                 "supported_inputs": supported, "missing_inputs": missing,
                                 "status": "supported" if supported_score is not None else "unavailable"}
+    if schedule_input is not None and canonical_return_summary(metrics)["primary_strategy"] in {"hold", "hold_with_sale_option"}:
+        categories["returns"]["schedule_calculation"] = schedule_input
     scored = [category for category in categories.values() if category["score"] is not None]
     supported_weight = sum(category["weight"] for category in scored)
     provisional_overall = (round(sum(category["score"] * category["weight"] for category in scored) / supported_weight, 1)
@@ -568,7 +591,7 @@ def score_deal(
         "overall": overall,
         "provisional_overall": provisional_overall,
         "data_quality": data_quality,
-        "score_policy": "observed-categories-v1",
+        "score_policy": SCORE_POLICY,
         "coverage": {"supported_categories": len(scored), "total_categories": len(categories),
                      "supported_weight": supported_weight, "total_weight": 100},
         **categories,

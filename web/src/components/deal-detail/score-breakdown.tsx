@@ -3,8 +3,9 @@
 import { motion } from "framer-motion";
 import { Card } from "@/components/ui/card";
 import { ScoreQualityBadge } from "@/components/deal-detail/score-quality-badge";
+import { EvidenceViewer } from "@/components/deal-detail/evidence-viewer";
 import { cn } from "@/lib/utils";
-import type { DealScores, ReturnSchedule, ScoreCategory } from "@/lib/types";
+import type { DealAnalysis, DealScores, ScoreCategory } from "@/lib/types";
 
 const CATEGORIES: Array<{ key: keyof DealScores; label: string }> = [
   { key: "returns", label: "Returns" },
@@ -22,6 +23,7 @@ const SCORE_INPUT_LABELS: Record<string, string> = {
   "target_returns.target_irr": "Target IRR",
   "target_returns.target_equity_multiple": "Target equity multiple",
   [CASH_ON_CASH_PATH]: "Target cash-on-cash return",
+  "target_returns.hold_scenario.schedule_median_cash_on_cash": "Median annual operating cash-on-cash",
   "market_location.market_rent_growth": "Market rent growth",
   "market_location.market_job_growth": "Market job growth",
   "market_location.market_vacancy_rate": "Market vacancy rate",
@@ -44,14 +46,49 @@ const SCORE_INPUT_LABELS: Record<string, string> = {
   "sponsor_evaluation.sponsor_full_cycle_deals": "Sponsor deals completed through exit",
 };
 
-function MissingScoreInputs({ paths, collapsed = false }: { paths: string[]; collapsed?: boolean }) {
+const SCORE_INPUT_GUIDANCE: Record<string, string> = {
+  "market_location.market_rent_growth": "Observed rent growth for the property’s market and reporting period.",
+  "market_location.market_job_growth": "Observed job growth for the property’s market and reporting period.",
+  "market_location.market_vacancy_rate": "Observed vacancy for comparable properties in the relevant market.",
+  "market_location.walk_score": "Published Walk Score for the property address.",
+  "underwriting_checks.break_even_occupancy": "Modeled occupancy needed to cover operating expenses and debt service.",
+  "underwriting_checks.dscr": "Modeled NOI and annual debt service on the same period and loan basis.",
+  "underwriting_checks.yield_on_cost": "Stabilized NOI divided by project cost. The score also needs the entry cap rate.",
+  "financial_projections.entry_cap_rate": "Capitalization rate at acquisition. Underwriting pairs it with yield on cost.",
+  "sponsor_evaluation.sponsor_full_cycle_deals": "Number of the sponsor’s investments completed through sale or exit.",
+  "deal_structure.gp_equity_coinvest_pct": "The sponsor’s own investment as a percentage of total deal equity.",
+};
+
+function MissingScoreInputs({ paths, analysis, collapsed = false }: {
+  paths: string[];
+  analysis?: DealAnalysis;
+  collapsed?: boolean;
+}) {
   if (paths.length === 0) return null;
 
   const list = (
-    <ul className="ml-4 mt-1 list-disc space-y-0.5 text-xs text-muted-foreground">
+    <ul className="ml-4 mt-1 list-disc space-y-2 text-xs text-muted-foreground">
       {paths.map(path => {
         const field = (path.split(".").at(-1) ?? path).replaceAll("_", " ");
-        return <li key={path}>{SCORE_INPUT_LABELS[path] ?? field.charAt(0).toUpperCase() + field.slice(1)}</li>;
+        const fact = analysis?.facts[path];
+        const findings = (analysis?.findings ?? []).filter(finding =>
+          finding.status !== "needs_review" && finding.related_paths?.includes(path));
+        const evidence = [...(fact?.evidence ?? []), ...findings.flatMap(finding => finding.evidence)];
+        const sources = [...new Map(evidence.map(source => [
+          [source.document_id, source.page, source.sheet, source.cell, source.table_row, source.table_column].join("/"),
+          source,
+        ])).values()];
+        return (
+          <li key={path}>
+            <span className="font-medium text-foreground">{SCORE_INPUT_LABELS[path] ?? field.charAt(0).toUpperCase() + field.slice(1)}</span>
+            {SCORE_INPUT_GUIDANCE[path] && <p>{SCORE_INPUT_GUIDANCE[path]}</p>}
+            {fact && fact.state !== "missing" && fact.reason && <p>{fact.reason}</p>}
+            {findings.map(finding => <p key={finding.id}>{finding.detail}</p>)}
+            {sources.length > 0 && <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1">
+              {sources.map((source, index) => <EvidenceViewer key={index} source={source} />)}
+            </div>}
+          </li>
+        );
       })}
     </ul>
   );
@@ -98,11 +135,11 @@ function cleanScoreNote(note: string): string {
  */
 export function ScoreBreakdown({
   scores,
-  returnSchedule,
+  analysis,
   viewerMode = false,
 }: {
   scores: Partial<DealScores>;
-  returnSchedule?: ReturnSchedule | null;
+  analysis?: DealAnalysis;
   viewerMode?: boolean;
 }) {
   if (!scores || Object.keys(scores).length === 0) {
@@ -118,7 +155,7 @@ export function ScoreBreakdown({
 
   const visibleOverall = typeof scores.overall === "number" ? scores.overall : scores.provisional_overall;
   const supportedCount = CATEGORIES.filter(category => typeof (scores[category.key] as ScoreCategory | undefined)?.score === "number").length;
-  const hasReviewedReturnSchedule = returnSchedule?.rows.some(row => row.cash_on_cash_pct != null);
+  const hasReviewedReturnSchedule = analysis?.return_schedule?.rows.some(row => row.cash_on_cash_pct != null);
 
   return (
     <Card elevated className="p-6">
@@ -168,11 +205,14 @@ export function ScoreBreakdown({
                 </div>
                 {showSchedule && (
                   <p className="mt-1 text-xs text-muted-foreground">
-                    The reviewed schedule shows projected cash-on-cash by year. The Returns score requires a single primary return figure.
+                    The schedule needs cited annual operating cash-on-cash figures with an investor class, equity basis and dated period.
                   </p>
                 )}
                 {context.length > 0 && <p className="mt-1 text-xs text-muted-foreground">{context.join(" · ")}</p>}
-                <MissingScoreInputs paths={missingInputs} />
+                {!showSchedule && ["market", "underwriting", "sponsor"].includes(c.key) && missingInputs.length > 0 && (
+                  <p className="mt-2 text-xs font-medium">Any one complete criterion can start this score.</p>
+                )}
+                <MissingScoreInputs paths={missingInputs} analysis={analysis} />
               </div>
             );
           }
@@ -217,7 +257,7 @@ export function ScoreBreakdown({
                   ))}
                 </div>
               )}
-              <MissingScoreInputs paths={missing} collapsed />
+              <MissingScoreInputs paths={missing} analysis={analysis} collapsed />
             </div>
           );
         })}

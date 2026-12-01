@@ -94,6 +94,7 @@ export interface SourceFinding {
   title: string;
   detail: string;
   evidence: AnalysisFact["evidence"];
+  related_paths?: string[];
   status: "current" | "needs_review" | "resolved";
   decision?: {
     text: string;
@@ -473,6 +474,19 @@ export interface ScoreCategory {
   supported_inputs?: string[];
   missing_inputs?: string[];
   status?: "supported" | "unavailable";
+  schedule_calculation?: ReturnScheduleCalculation;
+}
+
+export interface ReturnScheduleCalculation {
+  value: number;
+  label: string;
+  identity: AnalysisFact["identity"];
+  formula: string;
+  included_years: number[];
+  unavailable_years: number[];
+  excluded_one_off_years: number[];
+  evidence: AnalysisFact["evidence"];
+  method: string;
 }
 
 export interface DealScores {

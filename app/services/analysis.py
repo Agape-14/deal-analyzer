@@ -16,12 +16,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.canonical_metrics import HOLD_CASH_YIELD_PATHS, canonical_return_summary, get_path, primary_strategy
 from app.services.math_checker import MATH_CHECK_POLICY, TOTAL_EQUITY_PATH
-from app.services.return_schedules import SCHEDULE_KEY, active_sources_fingerprint, project_return_schedule
+from app.services.return_schedules import SCHEDULE_KEY, active_sources_fingerprint, project_return_schedule, schedule_score_input
 from app.services.review_coverage import GROUP_REVIEWS_KEY, build_review_coverage
 from app.services.review_findings import FINDINGS_KEY, project_findings
 from app.services.review_readiness import review_readiness
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 ACCEPTED = {"checked", "calculated", "manual"}
 BAD = {"wrong", "missing", "unverifiable", "stale", "math_failed"}
 RETURN_REVIEWS_KEY = "_return_reviews"
@@ -76,6 +76,7 @@ _register("financial_projections", "percent", "entry_cap_rate exit_cap_rate occu
 _register("construction_costs", "currency", "hard_costs hard_costs_total soft_costs soft_costs_total land_cost land_cost_total contingency contingency_total total_project_cost hard_costs_per_unit soft_costs_per_unit land_cost_per_unit total_project_cost_per_unit hard_costs_per_sqft")
 _register("construction_costs", "percent", "contingency_pct")
 _register("construction_costs", "currency", "preconstruction_soft_costs city_agency_fees offsite_development_costs onsite_construction_costs construction_leaseup_soft_costs financing_costs")
+_register("construction_costs", "currency", "land_and_design_carry_costs interim_noi_adjustment development_cost_before_financing")
 _register("financial_projections", "currency", "untrended_noi interest_only_debt_service amortizing_debt_service")
 _register("underwriting_checks", "multiple", "dscr")
 _register("underwriting_checks", "percent", "yield_on_cost break_even_occupancy")
@@ -157,7 +158,7 @@ def number(value, unit):
         elif unit == "multiple":
             value = value.removesuffix("x").strip()
         elif unit == "currency":
-            value = value.removeprefix("$").strip()
+            value = "-" + value[2:].strip() if value.startswith("-$") else value.removeprefix("$").strip()
     try:
         parsed = float(value)
         return parsed if math.isfinite(parsed) else None
@@ -169,7 +170,7 @@ def valid_number(path, value, unit):
     parsed = number(value, unit)
     if parsed is None:
         return None
-    if unit in {"currency", "count", "multiple", "years", "months"} and parsed < 0:
+    if unit in {"currency", "count", "multiple", "years", "months"} and parsed < 0 and path != "construction_costs.interim_noi_adjustment":
         return None
     if unit == "count" and not parsed.is_integer():
         return None
@@ -568,11 +569,13 @@ def analysis_for_deal(deal, *, reading_documents=None):
 
 
 def effective_scores(deal):
+    from app.services.deal_scorer import SCORE_POLICY
+
     scores = copy.deepcopy(deal.scores or {})
     analysis = analysis_for_deal(deal)
     stale = (scores.get("analysis_input_hash") != analysis["input_hash"]
              or scores.get("input_policy") != "accepted-facts-v1"
-             or scores.get("score_policy") != "observed-categories-v1"
+             or scores.get("score_policy") != SCORE_POLICY
              or scores.get("math_policy") != MATH_CHECK_POLICY)
     if stale:
         scores = score_accepted_deal(deal, deal.metrics or {})
@@ -581,7 +584,11 @@ def effective_scores(deal):
     scores["data_quality"] = gate
     from app.services.score_comparison import comparison_basis
 
-    scores["comparison_basis"] = comparison_basis(scores, analysis["facts"])
+    calculation = (scores.get("returns") or {}).get("schedule_calculation")
+    facts = analysis["facts"]
+    if calculation:
+        facts = {**facts, calculation["path"]: calculation}
+    scores["comparison_basis"] = comparison_basis(scores, facts)
     return scores
 
 
@@ -629,7 +636,11 @@ def score_accepted_deal(deal, metrics):
         for path, fact in analysis["facts"].items() if fact["state"] in ACCEPTED
     }
     inputs["_verification"] = copy.deepcopy(metrics.get("_verification") or {})
-    scores = score_deal(inputs, math_checks=run_math_checks(inputs, contexts=math_check_contexts(metrics, analysis["facts"])))
+    scores = score_deal(
+        inputs,
+        math_checks=run_math_checks(inputs, contexts=math_check_contexts(metrics, analysis["facts"])),
+        schedule_input=schedule_score_input(analysis["return_schedule"]),
+    )
     scores["input_policy"] = "accepted-facts-v1"
     scores["math_policy"] = MATH_CHECK_POLICY
     scores["analysis_input_hash"] = analysis["input_hash"]

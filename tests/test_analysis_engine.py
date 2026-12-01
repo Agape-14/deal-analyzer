@@ -355,6 +355,7 @@ def test_overall_uses_complete_observed_categories_without_global_verifier_flag(
 def test_effective_scores_rebuild_old_policy_without_mutating_saved_scores():
     from types import SimpleNamespace
     from app.services.analysis import effective_scores, SCHEMA_VERSION
+    from app.services.deal_scorer import SCORE_POLICY
     metrics = manual_metrics()
     metrics["deal_structure"]["ltv"] = 65
     metrics["_provenance"]["deal_structure.ltv"] = {"status": "manual"}
@@ -366,7 +367,7 @@ def test_effective_scores_rebuild_old_policy_without_mutating_saved_scores():
     assert scores["risk"]["score"] == 7
     assert scores["market"]["score"] is None
     assert scores["data_quality"]["analysis_version"] == 7
-    assert scores["score_policy"] == "observed-categories-v1"
+    assert scores["score_policy"] == SCORE_POLICY
     assert deal.scores == saved_scores
 
 

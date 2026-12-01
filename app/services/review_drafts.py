@@ -79,6 +79,8 @@ is not evidence that it is absent. Return an empty coverage array when unsure.
 Use findings for material source conflicts or useful source qualifications.
 Give each finding a short, stable title and exact supporting citations. A
 conflict needs two distinct quotes. Phrase findings as source observations.
+Use related_paths for up to four exact deal fields the finding helps explain.
+Use an empty list when the finding does not concern a particular field.
 If one PDF shows a complete annual LP cash-flow series for one class and
 scenario, include a return_crosscheck with its exact quoted years, signed
 cash amounts and scope. Include all years, including an explicit zero.

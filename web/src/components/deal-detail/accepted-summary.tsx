@@ -86,7 +86,7 @@ export function AcceptedSummary({ deal }: { deal: DealDetail }) {
       </details>
       {intake && <details className="mt-3 text-xs text-muted-foreground"><summary className="cursor-pointer">Deal details from your documents</summary><div className="mt-2 space-y-2">{intake.name_origin === "filename" && !intake.auto_fields?.project_name && <p>The deal title comes from the first filename. You can rename it in Analysis.</p>}{Object.entries(intake.auto_fields ?? {}).map(([key, meta]) => <p key={key}>{key.replaceAll("_", " ")}: {meta.sources.map((source, index) => <a key={index} className="underline mr-2" href={`/api/deals/documents/${source.document_id}/file${source.page ? `#page=${source.page}` : ""}`} target="_blank" rel="noreferrer">{source.document_name}{source.page ? ` · page ${source.page}` : ""}</a>)}</p>)}{!!intake.identity_conflicts?.length && <p className="text-warning">Conflicting document labels: {intake.identity_conflicts.map(key => key.replaceAll("_", " ")).join(", ")}. Check these details in Analysis.</p>}</div></details>}
     </Card>
-    <ScoreBreakdown scores={deal.scores ?? {}} returnSchedule={analysis.return_schedule} />
+    <ScoreBreakdown scores={deal.scores ?? {}} analysis={analysis} />
     <ReturnContextPanel deal={deal} />
     <ReturnCrosscheckPanel check={analysis.return_crosscheck} />
     <ReturnSchedulePanel deal={deal} />
