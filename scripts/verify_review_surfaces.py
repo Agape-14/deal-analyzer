@@ -25,9 +25,13 @@ OPERATING_ROWS = (
 )
 BUDGET_ROWS = {
     "total_project_cost": "Total Project Cost",
+    "total_project_cost_per_unit": "Total Cost/Unit",
     "hard_costs_total": "Hard Costs Total",
+    "hard_costs_per_unit": "Hard Costs/Unit",
     "soft_costs_total": "Soft Costs",
+    "soft_costs_per_unit": "Soft Costs/Unit",
     "land_cost_total": "Land Cost",
+    "land_cost_per_unit": "Land Cost/Unit",
     "financing_costs": "Financing Costs",
     "preconstruction_soft_costs": "Preconstruction Soft Costs",
     "city_agency_fees": "City and Agency Fees",
@@ -37,6 +41,18 @@ BUDGET_ROWS = {
     "land_and_design_carry_costs": "Land and Design Carry Costs",
     "interim_noi_adjustment": "Interim NOI Adjustment",
     "development_cost_before_financing": "Development Cost Before Financing",
+}
+PROJECT_ROWS = {
+    "unit_count": "Unit Count",
+    "total_sqft": "Total SqFt",
+    "project_type": "Project Type",
+    "construction_type": "Construction Type",
+    "entitlement_status": "Entitlement Status",
+    "unit_mix": "Unit Mix",
+    "construction_timeline": "Construction Timeline",
+    "construction_start": "Construction Start",
+    "completion_date": "Completion Date",
+    "expected_stabilization": "Expected Stabilization",
 }
 SCORE_ROWS = {
     "overall": "Overall Score", "returns": "Returns Score", "market": "Market Score",
@@ -87,6 +103,12 @@ def _pdf(summary, content):
     minimum = (metrics.get("deal_structure") or {}).get("minimum_investment")
     if minimum is not None:
         _text_check(text, f"Minimum Investment {_fmt_money(minimum)}", "minimum investment", deal_id)
+    units = (metrics.get("project_details") or {}).get("unit_count")
+    if units is not None:
+        _text_check(text, f"Unit Count {units:,.0f}", "unit count", deal_id)
+    cost_per_unit = (metrics.get("construction_costs") or {}).get("total_project_cost_per_unit")
+    if cost_per_unit is not None:
+        _text_check(text, f"Total Project Cost per Unit {_fmt_money(cost_per_unit)}", "total project cost per unit", deal_id)
     costs = {path: fact for path, fact in analysis["facts"].items() if path.startswith("construction_costs.")
              and fact.get("state") in {"checked", "manual", "calculated"} and fact.get("value") is not None}
     for fact in costs.values():
@@ -155,6 +177,10 @@ def _spreadsheet(workbook, summaries):
             check("SCORES", f"{label} basis", ", ".join(basis) or None)
         check("DEAL STRUCTURE", "Total Project Cost", (metrics.get("deal_structure") or {}).get("total_project_cost"))
         check("DEAL STRUCTURE", "Minimum Investment", (metrics.get("deal_structure") or {}).get("minimum_investment"))
+        for key, label in PROJECT_ROWS.items():
+            check("PROJECT DETAILS", label, (metrics.get("project_details") or {}).get(key))
+        cost_per_unit = (metrics.get("construction_costs") or {}).get("total_project_cost_per_unit")
+        check("PROJECT DETAILS", "Total Project Cost per Unit", cost_per_unit)
         for key, label in BUDGET_ROWS.items():
             value = (metrics.get("construction_costs") or {}).get(key)
             check("CONSTRUCTION COSTS", label, value)

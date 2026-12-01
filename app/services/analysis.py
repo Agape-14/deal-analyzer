@@ -21,7 +21,7 @@ from app.services.review_coverage import GROUP_REVIEWS_KEY, build_review_coverag
 from app.services.review_findings import FINDINGS_KEY, project_findings
 from app.services.review_readiness import review_readiness
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 ACCEPTED = {"checked", "calculated", "manual"}
 BAD = {"wrong", "missing", "unverifiable", "stale", "math_failed"}
 RETURN_REVIEWS_KEY = "_return_reviews"
@@ -312,6 +312,38 @@ def _primary_strategy_with_accepted_terms(metrics, accepted, facts):
     })
 
 
+def _project_cost_per_unit(facts):
+    path = "construction_costs.total_project_cost_per_unit"
+    prior = facts.get(path)
+    if prior and (prior.locked or prior.state in ACCEPTED or prior.state == "disputed"):
+        return None
+    units = facts.get("project_details.unit_count")
+    if not units or units.state not in ACCEPTED or not units.value or units.value <= 0:
+        return None
+    totals = [facts.get(key) for key in ("construction_costs.total_project_cost", "deal_structure.total_project_cost")]
+    if any(fact and fact.state == "disputed" for fact in totals):
+        return None
+    costs = [fact for fact in totals if fact and fact.state in ACCEPTED]
+    if not costs or (len(costs) == 2 and abs(costs[0].value - costs[1].value) > 1):
+        return None
+
+    context = {}
+    for dimension in ("scenario", "debt_phase", "period", "currency"):
+        values = [getattr(fact.identity, dimension) for fact in [units, *reversed(costs)]]
+        scopes = {value.casefold(): value for value in values if value.casefold() not in {"unspecified", "unknown", ""}}
+        if len(scopes) > 1:
+            return None
+        if scopes:
+            context[dimension] = next(iter(scopes.values()))
+    cost = costs[0]
+    unit, label = REGISTRY[path]
+    formula = "Total project cost ÷ reviewed unit count"
+    return Fact(path=path, label=label, identity=identity(path, unit, context),
+                value=round(cost.value / units.value, 2), state="calculated",
+                formula=formula, reason=formula, dependencies=[cost.path, units.path],
+                evidence=cost.evidence + units.evidence)
+
+
 def build_analysis(metrics, documents=None, property_type="multifamily"):
     metrics = copy.deepcopy(metrics) if isinstance(metrics, dict) else {}
     documents = documents or []
@@ -440,6 +472,14 @@ def build_analysis(metrics, documents=None, property_type="multifamily"):
                            state="calculated", dependencies=dependencies, formula=formula,
                            evidence=[e for f in inputs for e in f.evidence])
         reviewed_contexts[path] = formula_context
+
+    # A previously reported figure remains in the raw metrics for audit.
+    cost_per_unit = _project_cost_per_unit(facts)
+    if cost_per_unit:
+        facts[cost_per_unit.path] = cost_per_unit
+        reviewed_contexts[cost_per_unit.path] = cost_per_unit.identity.model_dump(
+            include={"scenario", "debt_phase", "period", "currency"},
+        )
 
     # Other historical derived values require a recorded dependency fingerprint.
     for path, fact in facts.items():

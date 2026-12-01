@@ -371,6 +371,42 @@ def test_effective_scores_rebuild_old_policy_without_mutating_saved_scores():
     assert deal.scores == saved_scores
 
 
+@pytest.mark.parametrize(("units", "count_status", "budget", "budget_context", "prior_status", "expected"), [
+    (40, "manual", None, {}, None, 25_000),
+    (0, "manual", None, {}, None, None),
+    (40, None, None, {}, None, None),
+    (40, "manual", 950_000, {}, None, None),
+    (40, "manual", 1_000_000, {"period": "Earlier budget"}, None, None),
+    (40, "manual", 1_000_000, {}, "manual", 23_000),
+    (40, "manual", 1_000_000, {}, "wrong", None),
+])
+def test_cost_per_unit_preserves_accepted_figures_and_requires_compatible_inputs(
+    units, count_status, budget, budget_context, prior_status, expected,
+):
+    unit_path = "project_details.unit_count"
+    structure_path = "deal_structure.total_project_cost"
+    budget_path = "construction_costs.total_project_cost"
+    ratio_path = "construction_costs.total_project_cost_per_unit"
+    provenance = {structure_path: {"status": "manual"}}
+    construction_costs = {}
+    if count_status:
+        provenance[unit_path] = {"status": count_status}
+    if budget is not None:
+        provenance[budget_path] = {"status": "manual"}
+        construction_costs["total_project_cost"] = budget
+    if prior_status:
+        provenance[ratio_path] = {"status": prior_status}
+        construction_costs["total_project_cost_per_unit"] = 23_000
+    result = build_analysis({
+        "project_details": {"unit_count": units},
+        "deal_structure": {"total_project_cost": 1_000_000},
+        "construction_costs": construction_costs,
+        "_provenance": provenance,
+        "_fact_context": {budget_path: budget_context, structure_path: {"period": "Current budget"}},
+    })
+    assert (result["accepted_metrics"].get("construction_costs") or {}).get("total_project_cost_per_unit") == expected
+
+
 def test_codex_confirmed_categories_do_not_require_legacy_verifier_timestamp():
     from types import SimpleNamespace
     from app.services.analysis import score_accepted_deal

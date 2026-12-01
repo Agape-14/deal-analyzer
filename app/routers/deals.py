@@ -684,6 +684,16 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
         context = schedule_calculation(deal).get("identity") or {}
         return " · ".join(context.get(key) or "" for key in ("investor_class", "basis", "period")) if context else None
 
+    def project_cost_per_unit(deal):
+        costs = analyses[deal.id]["accepted_metrics"].get("construction_costs") or {}
+        return costs.get("total_project_cost_per_unit")
+
+    def project_cost_per_unit_basis(deal):
+        if project_cost_per_unit(deal) is None:
+            return None
+        fact = analyses[deal.id]["facts"]["construction_costs.total_project_cost_per_unit"]
+        return " · ".join(filter(None, (fact.get("formula"), operating_fact_context(fact), source_reference(fact["evidence"])))) or None
+
     # Define metric rows by section
     sections = [
         ("SCORES", [
@@ -729,21 +739,32 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
         ]),
         ("PROJECT DETAILS", [
             ("Unit Count", lambda d: (analyses[d.id]["accepted_metrics"].get("project_details") or {}).get("unit_count")),
+            ("Total Project Cost per Unit", project_cost_per_unit),
+            ("Total Project Cost per Unit Basis", project_cost_per_unit_basis),
             ("Total SqFt", lambda d: (analyses[d.id]["accepted_metrics"].get("project_details") or {}).get("total_sqft")),
-            ("Price/Unit", lambda d: (analyses[d.id]["accepted_metrics"].get("project_details") or {}).get("price_per_unit")),
-            ("Price/SqFt", lambda d: (analyses[d.id]["accepted_metrics"].get("project_details") or {}).get("price_per_sqft")),
-            ("Construction Type", lambda d: (analyses[d.id]["accepted_metrics"].get("project_details") or {}).get("construction_type")),
-            ("Entitlement Status", lambda d: (analyses[d.id]["accepted_metrics"].get("project_details") or {}).get("entitlement_status")),
+        ] + [
+            (label, lambda d, key=key: (analyses[d.id]["accepted_metrics"].get("project_details") or {}).get(key))
+            for label, key in (
+                ("Project Type", "project_type"),
+                ("Construction Type", "construction_type"),
+                ("Entitlement Status", "entitlement_status"),
+                ("Unit Mix", "unit_mix"),
+                ("Construction Timeline", "construction_timeline"),
+                ("Construction Start", "construction_start"),
+                ("Completion Date", "completion_date"),
+                ("Expected Stabilization", "expected_stabilization"),
+            )
         ]),
         ("CONSTRUCTION COSTS", [
             ("Total Project Cost", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("total_project_cost")),
-            ("Total Cost/Unit", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("total_project_cost_per_unit")),
+            ("Total Cost/Unit", project_cost_per_unit),
             ("Hard Costs Total", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("hard_costs_total")),
             ("Hard Costs/Unit", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("hard_costs_per_unit")),
             ("Hard Costs/SqFt", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("hard_costs_per_sqft")),
             ("Land Cost", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("land_cost_total")),
             ("Land Cost/Unit", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("land_cost_per_unit")),
             ("Soft Costs", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("soft_costs_total")),
+            ("Soft Costs/Unit", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("soft_costs_per_unit")),
             ("Contingency", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("contingency_total")),
             ("Contingency %", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("contingency_pct")),
             ("Financing Costs", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("financing_costs")),
@@ -797,6 +818,8 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
                     if (section_name == "TARGET RETURNS" and metric_name in percent_return_labels
                             or metric_name == "Returns schedule median (%)"):
                         cell.number_format = _PERCENTAGE_POINT_FORMAT
+                    elif metric_name in {"Total Project Cost per Unit", "Total Cost/Unit"}:
+                        cell.number_format = "#,##0.00"
                     values.append((col_idx, val))
 
             if section_name == "SCORES" and metric_name in score_rows and len(values) >= 2:

@@ -303,12 +303,13 @@ async def deal_pdf_report(deal_id: int, db: AsyncSession = Depends(get_db)):
             story.append(_metric_table(rows))
 
     # Project details
+    project_cost_per_unit = (metrics.get("construction_costs") or {}).get("total_project_cost_per_unit")
     story.append(Paragraph("Project Details", styles["SectionHeading"]))
     story.append(_metric_table([
-        ("Unit Count", str(pd_.get("unit_count") or "—")),
+        ("Unit Count", f"{pd_['unit_count']:,.0f}" if pd_.get("unit_count") is not None else "—"),
+        ("Total Project Cost per Unit", _fmt_money(project_cost_per_unit)),
         ("Total SqFt", f"{pd_['total_sqft']:,}" if pd_.get("total_sqft") else "—"),
-        ("Price / Unit", _fmt_money(pd_.get("price_per_unit"))),
-        ("Price / SqFt", _fmt_money(pd_.get("price_per_sqft"))),
+        ("Project Type", pd_.get("project_type") or "—"),
         ("Construction Type", pd_.get("construction_type") or "—"),
         ("Entitlement Status", pd_.get("entitlement_status") or "—"),
     ]))

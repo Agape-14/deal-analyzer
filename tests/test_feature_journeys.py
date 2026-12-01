@@ -92,10 +92,13 @@ async def test_excel_exports_signed_reviewed_budget_components(client):
     deal = await new_deal(client, "Reviewed development")
     other = await new_deal(client, "Pending review")
     url = f"/api/deals/{deal}"
+    old_budget = await client.put(url, json={"metrics": {"construction_costs": {"total_project_cost_per_unit": 54_500}}})
+    assert old_budget.status_code == 200, old_budget.text
     amounts = {
         "Land Cost": ("land_cost_total", 200_000),
         "Hard Costs Total": ("hard_costs_total", 600_000),
         "Soft Costs": ("soft_costs_total", 180_000),
+        "Soft Costs/Unit": ("soft_costs_per_unit", 9_000),
         "Land and Design Carry Costs": ("land_and_design_carry_costs", 20_000),
         "Interim NOI Adjustment": ("interim_noi_adjustment", -10_000),
         "Development Cost Before Financing": ("development_cost_before_financing", 990_000),
@@ -103,10 +106,15 @@ async def test_excel_exports_signed_reviewed_budget_components(client):
         "Total Project Cost": ("total_project_cost", 1_090_001),
     }
     quotes = {label: f"{label} {'-' if value < 0 else ''}${abs(value):,}" for label, (_, value) in amounts.items()}
+    project_rows = [
+        ("unit_count", 20, "Total Units 20."),
+        ("construction_start", "July 2027", "Construction start: July 2027."),
+    ]
     async with async_session() as db:
         doc = DealDocument(
             deal_id=deal, filename="synthetic-budget.pdf", file_path="synthetic-budget.pdf",
-            file_sha256="a" * 64, page_count=1, extracted_text="--- Page 1 ---\n" + "\n".join(quotes.values()),
+            file_sha256="a" * 64, page_count=1,
+            extracted_text="--- Page 1 ---\n" + "\n".join([*quotes.values(), *(quote for _, _, quote in project_rows)]),
         )
         db.add(doc)
         await db.commit()
@@ -117,6 +125,9 @@ async def test_excel_exports_signed_reviewed_budget_components(client):
     facts = [{"path": f"construction_costs.{key}", "value": value, "currency": "USD",
               "source_doc_id": document_id, "source_page": 1, "source_excerpt": quotes[label]}
              for label, (key, value) in amounts.items()]
+    facts.extend({"path": f"project_details.{key}", "value": value,
+                  "source_doc_id": document_id, "source_page": 1, "source_excerpt": quote}
+                 for key, value, quote in project_rows)
     loaded = await client.post(f"{review}/draft", json={
         "package_id": packet.json()["packet"]["package_id"], "facts": facts,
     })
@@ -137,6 +148,10 @@ async def test_excel_exports_signed_reviewed_budget_components(client):
     assert reported.status_code == 200, reported.text
     detail = (await client.get(url)).json()
     costs = detail["analysis"]["accepted_metrics"]["construction_costs"]
+    derived = detail["analysis"]["facts"]["construction_costs.total_project_cost_per_unit"]
+    assert derived["value"] == 54_500.05 and derived["state"] == "calculated"
+    assert derived["dependencies"] == ["construction_costs.total_project_cost", "project_details.unit_count"]
+    assert detail["metrics"]["construction_costs"]["total_project_cost_per_unit"] == 54_500
     for key, value in amounts.values():
         assert costs[key] == value
 
@@ -151,18 +166,26 @@ async def test_excel_exports_signed_reviewed_budget_components(client):
         sheet = workbook["Deal Comparison"]
         assert sheet["B1"].value == "Pending review"
         rows = {}
-        in_budget = False
+        project = {}
+        section = None
         for label, unreviewed, reviewed in sheet.values:
-            if label == "CONSTRUCTION COSTS":
-                in_budget = True
+            if label in {"PROJECT DETAILS", "CONSTRUCTION COSTS"}:
+                section = label
             elif label == "FINANCIAL PROJECTIONS":
                 break
-            elif in_budget and label in amounts:
+            elif section == "PROJECT DETAILS":
+                project[label] = (unreviewed, reviewed)
+            elif section == "CONSTRUCTION COSTS" and label:
                 rows[label] = (unreviewed, reviewed)
     finally:
         workbook.close()
     for label, (_, value) in amounts.items():
         assert rows[label] == (None, value)
+    assert project["Unit Count"] == (None, 20)
+    assert project["Total Project Cost per Unit"] == rows["Total Cost/Unit"] == (None, 54_500.05)
+    assert project["Total Project Cost per Unit Basis"][0] is None
+    assert "Total project cost ÷ reviewed unit count" in project["Total Project Cost per Unit Basis"][1]
+    assert project["Construction Start"] == (None, "July 2027")
     exported = {label: row[1] for label, row in rows.items()}
     development = sum(exported[label] for label in (
         "Land Cost", "Hard Costs Total", "Soft Costs", "Land and Design Carry Costs", "Interim NOI Adjustment",
@@ -178,6 +201,8 @@ async def test_excel_exports_signed_reviewed_budget_components(client):
     assert "Interim noi adjustment $-10,000" in text
     assert "Development cost before financing $990,000" in text
     assert "Total project cost $1,090,001" in text
+    assert "Unit Count 20" in text
+    assert "Total Project Cost per Unit $54,500" in text
 
 
 async def test_reviewed_return_scope_and_withholding_reach_all_outputs(client):
