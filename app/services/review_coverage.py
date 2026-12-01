@@ -19,21 +19,34 @@ def source_reading(documents):
         if not document.get("included_in_review", document.get("source_role", "active") == "active"):
             continue
         quality = document.get("extraction_quality") or document.get("reading") or {}
-        issues = list(quality.get("warnings") or [])
-        if quality.get("empty_pages"):
-            issues.append("Some source pages have no readable text.")
-        if quality.get("error"):
-            issues.append("Document reading reported an error.")
-        if quality.get("status") in {"queued", "extracting", "error"} or document.get("has_text") is False:
+        reading_status = quality.get("status")
+        in_progress = reading_status in {"queued", "extracting"}
+        issues = list(quality.get("warnings") or []) if not in_progress else []
+        empty_pages = quality.get("empty_pages")
+        if empty_pages and not in_progress:
+            pages = (
+                sorted({page for page in empty_pages if type(page) is int and page > 0})
+                if isinstance(empty_pages, list) else []
+            )
+            if pages:
+                label = "Page" if len(pages) == 1 else "Pages"
+                issues.append(f"{label} {', '.join(map(str, pages))} had no readable text. Check the original PDF.")
+            else:
+                issues.append("Some source pages have no readable text. Check the original PDF.")
+        if not in_progress and (reading_status == "error" or quality.get("error")):
+            issues.append("Reading failed. Refresh document text or upload a readable copy.")
+        elif not in_progress and document.get("has_text") is False and not issues:
+            issues.append("No readable text was found. Check the original or upload a readable copy.")
+        if in_progress or reading_status == "error" or document.get("has_text") is False:
             status = "unread"
         elif issues:
             status = "partial"
-        elif document.get("has_text") and quality.get("status") == "extracted":
+        elif document.get("has_text") and reading_status == "extracted":
             status = "read"
         else:
             status = "unknown"
         readings.append({"id": document["id"], "filename": document.get("filename", ""),
-                         "status": status, "issues": issues})
+                         "status": status, "issues": issues, "reading_in_progress": in_progress})
     status = next((state for state in ("unread", "partial", "unknown")
                    if any(document["status"] == state for document in readings)), "read") if readings else "no_documents"
     return {"status": status, "documents": readings}

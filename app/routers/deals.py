@@ -20,8 +20,9 @@ from app.services.math_checker import run_math_checks
 from app.services.market_data import fetch_market_data
 from app.services.cashflow_projector import project_cash_flows
 from app.services.waterfall_calculator import waterfall_from_deal
-from app.services.canonical_metrics import canonical_return_summary
-from app.services.analysis import analysis_for_deal, effective_scores, math_check_contexts
+from app.services.canonical_metrics import canonical_return_summary, get_path
+from app.services.analysis import REGISTRY, analysis_for_deal, effective_scores, math_check_contexts
+from app.services.reviewed_details import reviewed_detail_rows
 from app.services.financial_presentation import (
     RETURN_LABELS, accepted_return_fact, operating_fact_context, optional_sale_returns, return_context, return_evidence,
     cash_flow_check_context,
@@ -684,15 +685,30 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
         context = schedule_calculation(deal).get("identity") or {}
         return " · ".join(context.get(key) or "" for key in ("investor_class", "basis", "period")) if context else None
 
+    def accepted_metric(deal, path):
+        if path not in REGISTRY:
+            raise ValueError(f"Unknown reviewed comparison field: {path}")
+        return get_path(analyses[deal.id]["accepted_metrics"], path)
+
     def project_cost_per_unit(deal):
-        costs = analyses[deal.id]["accepted_metrics"].get("construction_costs") or {}
-        return costs.get("total_project_cost_per_unit")
+        return accepted_metric(deal, "construction_costs.total_project_cost_per_unit")
 
     def project_cost_per_unit_basis(deal):
         if project_cost_per_unit(deal) is None:
-            return None
+            return (analyses[deal.id].get("unit_cost_check") or {}).get("detail")
         fact = analyses[deal.id]["facts"]["construction_costs.total_project_cost_per_unit"]
-        return " · ".join(filter(None, (fact.get("formula"), operating_fact_context(fact), source_reference(fact["evidence"])))) or None
+        currency = fact["identity"].get("currency")
+        return " · ".join(filter(None, (
+            fact.get("formula"), operating_fact_context(fact),
+            currency if currency not in {"unspecified", "unknown"} else None,
+            source_reference(fact["evidence"]),
+        ))) or None
+
+    def selected_investor_class(deal):
+        value = analyses[deal.id].get("investor_class")
+        if isinstance(value, str) and value.strip().casefold() not in {"", "unspecified", "unknown"}:
+            return value.strip()
+        return None
 
     # Define metric rows by section
     sections = [
@@ -706,24 +722,24 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
             ("Returns schedule context", schedule_score_context),
         ]),
         ("DEAL STRUCTURE", [
-            ("Investment Class", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("investment_class")),
-            ("Minimum Investment", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("minimum_investment")),
-            ("Total Project Cost", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("total_project_cost")),
-            ("Total Equity", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("total_equity_required")),
-            ("Debt Amount", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("debt_amount")),
+            ("Investment Class", selected_investor_class),
+            ("Minimum Investment", lambda d: accepted_metric(d, "deal_structure.minimum_investment")),
+            ("Total Project Cost", lambda d: accepted_metric(d, "deal_structure.total_project_cost")),
+            ("Total Equity", lambda d: accepted_metric(d, "deal_structure.total_equity_required")),
+            ("Debt Amount", lambda d: accepted_metric(d, "deal_structure.debt_amount")),
             ("Debt Basis", lambda d: (analyses[d.id].get("financing") or {}).get("debt_amount_label") if
-             (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("debt_amount") is not None else None),
-            ("LTV", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("ltv")),
+             accepted_metric(d, "deal_structure.debt_amount") is not None else None),
+            ("LTV", lambda d: accepted_metric(d, "deal_structure.ltv")),
             ("LTV Context", lambda d: operating_fact_context(analyses[d.id]["facts"].get("deal_structure.ltv")) or None),
-            ("Loan-to-cost", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("loan_to_cost")),
+            ("Loan-to-cost", lambda d: accepted_metric(d, "deal_structure.loan_to_cost")),
             ("Loan-to-cost Context", lambda d: operating_fact_context(analyses[d.id]["facts"].get("deal_structure.loan_to_cost")) or None),
-            ("Interest Rate", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("interest_rate")),
-            ("Hold Period (yrs)", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("hold_period_years")),
-            ("Preferred Return", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("preferred_return")),
+            ("Interest Rate", lambda d: accepted_metric(d, "deal_structure.interest_rate")),
+            ("Hold Period (yrs)", lambda d: accepted_metric(d, "deal_structure.hold_period_years")),
+            ("Preferred Return", lambda d: accepted_metric(d, "deal_structure.preferred_return")),
             ("Preferred Return Context", lambda d: return_context(analyses[d.id]["facts"].get("deal_structure.preferred_return"))
-             if (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("preferred_return") is not None else None),
-            ("GP Co-Invest", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("gp_coinvest")),
-            ("Asset Mgmt Fee", lambda d: (analyses[d.id]["accepted_metrics"].get("deal_structure") or {}).get("fees_asset_mgmt")),
+             if accepted_metric(d, "deal_structure.preferred_return") is not None else None),
+            ("GP Co-Invest", lambda d: accepted_metric(d, "deal_structure.gp_equity_coinvest_pct")),
+            ("Asset Mgmt Fee", lambda d: accepted_metric(d, "deal_structure.fees_asset_mgmt")),
         ]),
         ("TARGET RETURNS", [
             row
@@ -735,15 +751,15 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
                 (f"{label} Evidence", lambda d, key=key: return_evidence(accepted_return_fact(analyses[d.id], key))),
             )
         ] + [
-            ("Projected Profit", lambda d: (analyses[d.id]["accepted_metrics"].get("target_returns") or {}).get("projected_profit")),
+            ("Projected Profit", lambda d: accepted_metric(d, "target_returns.total_project_profit")),
         ]),
         ("PROJECT DETAILS", [
-            ("Unit Count", lambda d: (analyses[d.id]["accepted_metrics"].get("project_details") or {}).get("unit_count")),
+            ("Unit Count", lambda d: accepted_metric(d, "project_details.unit_count")),
             ("Total Project Cost per Unit", project_cost_per_unit),
             ("Total Project Cost per Unit Basis", project_cost_per_unit_basis),
-            ("Total SqFt", lambda d: (analyses[d.id]["accepted_metrics"].get("project_details") or {}).get("total_sqft")),
+            ("Total SqFt", lambda d: accepted_metric(d, "project_details.total_sqft")),
         ] + [
-            (label, lambda d, key=key: (analyses[d.id]["accepted_metrics"].get("project_details") or {}).get(key))
+            (label, lambda d, key=key: accepted_metric(d, f"project_details.{key}"))
             for label, key in (
                 ("Project Type", "project_type"),
                 ("Construction Type", "construction_type"),
@@ -756,38 +772,37 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
             )
         ]),
         ("CONSTRUCTION COSTS", [
-            ("Total Project Cost", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("total_project_cost")),
+            ("Total Project Cost", lambda d: accepted_metric(d, "construction_costs.total_project_cost")),
             ("Total Cost/Unit", project_cost_per_unit),
-            ("Hard Costs Total", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("hard_costs_total")),
-            ("Hard Costs/Unit", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("hard_costs_per_unit")),
-            ("Hard Costs/SqFt", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("hard_costs_per_sqft")),
-            ("Land Cost", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("land_cost_total")),
-            ("Land Cost/Unit", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("land_cost_per_unit")),
-            ("Soft Costs", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("soft_costs_total")),
-            ("Soft Costs/Unit", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("soft_costs_per_unit")),
-            ("Contingency", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("contingency_total")),
-            ("Contingency %", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("contingency_pct")),
-            ("Financing Costs", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("financing_costs")),
-            ("Preconstruction Soft Costs", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("preconstruction_soft_costs")),
-            ("City and Agency Fees", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("city_agency_fees")),
-            ("Offsite Development", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("offsite_development_costs")),
-            ("Onsite Construction", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("onsite_construction_costs")),
-            ("Construction and Lease-up Soft Costs", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("construction_leaseup_soft_costs")),
-            ("Developer Fee", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("developer_fee_total")),
-            ("Land and Design Carry Costs", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("land_and_design_carry_costs")),
-            ("Interim NOI Adjustment", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("interim_noi_adjustment")),
-            ("Development Cost Before Financing", lambda d: (analyses[d.id]["accepted_metrics"].get("construction_costs") or {}).get("development_cost_before_financing")),
+            ("Hard Costs Total", lambda d: accepted_metric(d, "construction_costs.hard_costs_total")),
+            ("Hard Costs/Unit", lambda d: accepted_metric(d, "construction_costs.hard_costs_per_unit")),
+            ("Hard Costs/SqFt", lambda d: accepted_metric(d, "construction_costs.hard_costs_per_sqft")),
+            ("Land Cost", lambda d: accepted_metric(d, "construction_costs.land_cost_total")),
+            ("Land Cost/Unit", lambda d: accepted_metric(d, "construction_costs.land_cost_per_unit")),
+            ("Soft Costs", lambda d: accepted_metric(d, "construction_costs.soft_costs_total")),
+            ("Soft Costs/Unit", lambda d: accepted_metric(d, "construction_costs.soft_costs_per_unit")),
+            ("Contingency", lambda d: accepted_metric(d, "construction_costs.contingency_total")),
+            ("Contingency %", lambda d: accepted_metric(d, "construction_costs.contingency_pct")),
+            ("Financing Costs", lambda d: accepted_metric(d, "construction_costs.financing_costs")),
+            ("Preconstruction Soft Costs", lambda d: accepted_metric(d, "construction_costs.preconstruction_soft_costs")),
+            ("City and Agency Fees", lambda d: accepted_metric(d, "construction_costs.city_agency_fees")),
+            ("Offsite Development", lambda d: accepted_metric(d, "construction_costs.offsite_development_costs")),
+            ("Onsite Construction", lambda d: accepted_metric(d, "construction_costs.onsite_construction_costs")),
+            ("Construction and Lease-up Soft Costs", lambda d: accepted_metric(d, "construction_costs.construction_leaseup_soft_costs")),
+            ("Land and Design Carry Costs", lambda d: accepted_metric(d, "construction_costs.land_and_design_carry_costs")),
+            ("Interim NOI Adjustment", lambda d: accepted_metric(d, "construction_costs.interim_noi_adjustment")),
+            ("Development Cost Before Financing", lambda d: accepted_metric(d, "construction_costs.development_cost_before_financing")),
         ]),
         ("FINANCIAL PROJECTIONS", [
-            ("Stabilized NOI", lambda d: (analyses[d.id]["accepted_metrics"].get("financial_projections") or {}).get("stabilized_noi")),
+            ("Stabilized NOI", lambda d: accepted_metric(d, "financial_projections.stabilized_noi")),
             ("Stabilized NOI Context", lambda d: operating_fact_context(analyses[d.id]["facts"].get("financial_projections.stabilized_noi")) or None),
-            ("Untrended NOI", lambda d: (analyses[d.id]["accepted_metrics"].get("financial_projections") or {}).get("untrended_noi")),
+            ("Untrended NOI", lambda d: accepted_metric(d, "financial_projections.untrended_noi")),
             ("Untrended NOI Context", lambda d: operating_fact_context(analyses[d.id]["facts"].get("financial_projections.untrended_noi")) or None),
-            ("Entry Cap Rate", lambda d: (analyses[d.id]["accepted_metrics"].get("financial_projections") or {}).get("entry_cap_rate")),
-            ("Exit Cap Rate", lambda d: (analyses[d.id]["accepted_metrics"].get("financial_projections") or {}).get("exit_cap_rate")),
-            ("Avg Rent/Unit", lambda d: (analyses[d.id]["accepted_metrics"].get("financial_projections") or {}).get("avg_rent_per_unit")),
-            ("Rent Growth", lambda d: (analyses[d.id]["accepted_metrics"].get("financial_projections") or {}).get("rent_growth_assumption")),
-            ("Occupancy", lambda d: (analyses[d.id]["accepted_metrics"].get("financial_projections") or {}).get("occupancy_assumption")),
+            ("Entry Cap Rate", lambda d: accepted_metric(d, "financial_projections.entry_cap_rate")),
+            ("Exit Cap Rate", lambda d: accepted_metric(d, "financial_projections.exit_cap_rate")),
+            ("Avg Rent/Unit", lambda d: accepted_metric(d, "financial_projections.avg_rent_per_unit")),
+            ("Rent Growth", lambda d: accepted_metric(d, "financial_projections.rent_growth_assumption")),
+            ("Occupancy", lambda d: accepted_metric(d, "financial_projections.occupancy_assumption")),
         ]),
     ]
 
@@ -816,7 +831,8 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
                     cell.alignment = Alignment(horizontal="center")
                 if isinstance(val, (int, float)):
                     if (section_name == "TARGET RETURNS" and metric_name in percent_return_labels
-                            or metric_name == "Returns schedule median (%)"):
+                            or metric_name == "Returns schedule median (%)"
+                            or section_name == "DEAL STRUCTURE" and metric_name == "GP Co-Invest"):
                         cell.number_format = _PERCENTAGE_POINT_FORMAT
                     elif metric_name in {"Total Project Cost per Unit", "Total Cost/Unit"}:
                         cell.number_format = "#,##0.00"
@@ -905,6 +921,19 @@ async def export_comparison(data: CompareRequest, db: AsyncSession = Depends(get
             "Deal", "Status", "Context", "Annual-period IRR (%)", "Cash-flow multiple", "Period", "Cash flow",
             "Flow context", "Source date", "Calculation", "Evidence",
         ), cash_flow_checks, (28, 18, 56, 24, 19, 13, 18, 32, 22, 62, 40), percent_column=4)
+
+    reviewed_rows = []
+    for deal in deals:
+        for detail in reviewed_detail_rows(analyses[deal.id]):
+            reviewed_rows.append((
+                deal.project_name, detail["path"], detail["section"], detail["label"],
+                detail["value"],
+                detail["unit"], detail["status"], detail["context"], detail["formula"], detail["source"],
+                deal.id,
+            ))
+    _write_comparison_sheet(wb.create_sheet("Reviewed Details"), (
+        "Deal", "Field path", "Section", "Field", "Value", "Unit", "Review status", "Context", "Calculation", "Source", "Deal ID",
+    ), reviewed_rows, (28, 54, 26, 34, 34, 18, 22, 86, 62, 64, 12), percent_column=5, unit_column=6)
 
     # Save to bytes
     buffer = io.BytesIO()

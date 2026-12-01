@@ -183,7 +183,7 @@ async def test_excel_exports_signed_reviewed_budget_components(client):
         assert rows[label] == (None, value)
     assert project["Unit Count"] == (None, 20)
     assert project["Total Project Cost per Unit"] == rows["Total Cost/Unit"] == (None, 54_500.05)
-    assert project["Total Project Cost per Unit Basis"][0] is None
+    assert project["Total Project Cost per Unit Basis"][0] == "Verify a positive unit count for the project."
     assert "Total project cost ÷ reviewed unit count" in project["Total Project Cost per Unit Basis"][1]
     assert project["Construction Start"] == (None, "July 2027")
     exported = {label: row[1] for label, row in rows.items()}

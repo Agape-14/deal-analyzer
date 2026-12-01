@@ -52,7 +52,9 @@ function reviewItems(deal: DealSummary): ReviewItem[] {
   for (const check of analysis.readiness?.checks ?? []) {
     if (check.status !== "incomplete" && check.status !== "attention") continue;
     if (check.key === "sources") {
-      const flagged = analysis.review_coverage?.sources.documents.filter(document => document.status !== "read") ?? [];
+      const unread = analysis.review_coverage?.sources.documents.filter(document => document.status !== "read") ?? [];
+      const flagged = unread.filter(document => !document.reading_in_progress);
+      if (unread.length > 0 && flagged.length === 0) continue;
       const sourceNames = flagged.slice(0, 2).map(document => document.filename).filter(Boolean).join(", ");
       const remaining = flagged.length > 2 ? ` and ${flagged.length - 2} more` : "";
       items.push({

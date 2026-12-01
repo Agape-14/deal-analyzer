@@ -63,7 +63,7 @@ export type ReviewSourceStatus = "read" | "partial" | "unread" | "unknown" | "no
 export interface ReviewCoverage {
   sources: {
     status: ReviewSourceStatus;
-    documents: Array<{ id: number; filename: string; status: ReviewSourceStatus; issues: string[] }>;
+    documents: Array<{ id: number; filename: string; status: ReviewSourceStatus; issues: string[]; reading_in_progress?: boolean }>;
   };
   groups: Array<{
     key: ReviewCoverageGroup;

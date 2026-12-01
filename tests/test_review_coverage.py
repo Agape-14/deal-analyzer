@@ -186,8 +186,15 @@ def test_approved_group_assessment_is_bound_to_sources_instead_of_metric_changes
 
 def test_unread_partial_and_excluded_sources_have_distinct_reading_states():
     document = source()
-    document["extraction_quality"].update(empty_pages=[2])
-    assert source_reading([document])["status"] == "partial"
+    document["extraction_quality"].update(empty_pages=[4, 2, 4])
+    partial = source_reading([document])
+    assert partial["status"] == "partial"
+    assert partial["documents"][0]["issues"] == ["Pages 2, 4 had no readable text. Check the original PDF."]
+    document["extraction_quality"]["status"] = "extracting"
+    pending = source_reading([document])
+    assert pending["status"] == "unread"
+    assert pending["documents"][0]["reading_in_progress"] is True
+    assert pending["documents"][0]["issues"] == []
     document["extraction_quality"] = {"status": "error", "error": "Parser failed"}
     assert source_reading([document])["status"] == "unread"
     document["included_in_review"] = False
@@ -221,18 +228,20 @@ def test_a_checked_annual_schedule_counts_as_the_primary_projection():
     assert group(coverage, "primary_return")["accepted_paths"] == ["_return_schedule"]
 
 
-def test_source_failure_suspends_an_absence_assessment_without_erasing_it():
+@pytest.mark.parametrize("assessment", ["not_stated", "not_applicable"])
+def test_source_failure_suspends_an_absence_assessment_without_erasing_it(assessment):
     metrics = reviewed_metrics()
     document = source()
     metrics[GROUP_REVIEWS_KEY] = {"construction_budget": {
-        "status": "not_stated", "reason": "No component budget is stated in the reviewed source.",
+        "status": assessment, "reason": "The reviewer accounted for the budget in the active source.",
         "sources_fingerprint": active_sources_fingerprint([document]), "reading_complete": True,
     }}
+    assert group(build_analysis(metrics, [document])["review_coverage"], "construction_budget")["status"] == assessment
     document["extraction_quality"] = {"status": "error"}
     analysis = build_analysis(metrics, [document])
     assert group(analysis["review_coverage"], "construction_budget")["status"] == "partial"
     assert analysis["returns"]["cash_on_cash"] == 8
-    assert metrics[GROUP_REVIEWS_KEY]["construction_budget"]["status"] == "not_stated"
+    assert metrics[GROUP_REVIEWS_KEY]["construction_budget"]["status"] == assessment
 
 
 def test_land_and_per_unit_values_do_not_hide_a_missing_construction_breakdown():

@@ -217,4 +217,6 @@ def review_readiness(analysis):
         _budget_check(analysis["facts"]),
         _return_check(analysis, coverage),
     ]
+    if unit_cost := analysis.get("unit_cost_check"):
+        checks.insert(3, _result("unit_cost", "Project cost per unit", **unit_cost))
     return {"checks": checks, "attention_count": sum(check["status"] in {"attention", "incomplete"} for check in checks)}

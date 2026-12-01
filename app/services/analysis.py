@@ -21,7 +21,7 @@ from app.services.review_coverage import GROUP_REVIEWS_KEY, build_review_coverag
 from app.services.review_findings import FINDINGS_KEY, project_findings
 from app.services.review_readiness import review_readiness
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 ACCEPTED = {"checked", "calculated", "manual"}
 BAD = {"wrong", "missing", "unverifiable", "stale", "math_failed"}
 RETURN_REVIEWS_KEY = "_return_reviews"
@@ -312,36 +312,50 @@ def _primary_strategy_with_accepted_terms(metrics, accepted, facts):
     })
 
 
-def _project_cost_per_unit(facts):
+def _project_cost_per_unit(facts, property_type):
     path = "construction_costs.total_project_cost_per_unit"
+    unit_path = "project_details.unit_count"
+    cost_paths = ("construction_costs.total_project_cost", "deal_structure.total_project_cost")
     prior = facts.get(path)
-    if prior and (prior.locked or prior.state in ACCEPTED or prior.state == "disputed"):
-        return None
-    units = facts.get("project_details.unit_count")
+    units = facts.get(unit_path)
+    if not (prior or units or property_type in {"multifamily", "mixed-use", "development"}):
+        return None, None
+
+    def check(status, detail, paths):
+        return {"status": status, "detail": detail, "paths": paths}
+
+    if prior and prior.state in ACCEPTED:
+        return None, check("checked", "A reviewed project cost per unit is available.", [path])
+    if prior and (prior.locked or prior.state == "disputed"):
+        return None, check("attention", "Resolve the saved cost-per-unit conflict before using this figure.", [path])
     if not units or units.state not in ACCEPTED or not units.value or units.value <= 0:
-        return None
-    totals = [facts.get(key) for key in ("construction_costs.total_project_cost", "deal_structure.total_project_cost")]
+        return None, check("incomplete", "Verify a positive unit count for the project.", [unit_path])
+    totals = [facts.get(key) for key in cost_paths]
     if any(fact and fact.state == "disputed" for fact in totals):
-        return None
+        return None, check("attention", "Resolve the disputed project total before calculating cost per unit.", list(cost_paths))
     costs = [fact for fact in totals if fact and fact.state in ACCEPTED]
-    if not costs or (len(costs) == 2 and abs(costs[0].value - costs[1].value) > 1):
-        return None
+    if not costs:
+        return None, check("incomplete", "Verify the total project cost.", list(cost_paths))
+    if len(costs) == 2 and abs(costs[0].value - costs[1].value) > 1:
+        return None, check("attention", "Reconcile the two reviewed project totals before calculating cost per unit.", list(cost_paths))
 
     context = {}
     for dimension in ("scenario", "debt_phase", "period", "currency"):
         values = [getattr(fact.identity, dimension) for fact in [units, *reversed(costs)]]
         scopes = {value.casefold(): value for value in values if value.casefold() not in {"unspecified", "unknown", ""}}
         if len(scopes) > 1:
-            return None
+            return None, check("attention", f"The reviewed inputs disagree on {dimension.replace('_', ' ')}.",
+                               [unit_path, *(fact.path for fact in costs)])
         if scopes:
             context[dimension] = next(iter(scopes.values()))
     cost = costs[0]
     unit, label = REGISTRY[path]
     formula = "Total project cost ÷ reviewed unit count"
-    return Fact(path=path, label=label, identity=identity(path, unit, context),
-                value=round(cost.value / units.value, 2), state="calculated",
-                formula=formula, reason=formula, dependencies=[cost.path, units.path],
-                evidence=cost.evidence + units.evidence)
+    result = Fact(path=path, label=label, identity=identity(path, unit, context),
+                  value=round(cost.value / units.value, 2), state="calculated",
+                  formula=formula, reason=formula, dependencies=[cost.path, units.path],
+                  evidence=cost.evidence + units.evidence)
+    return result, check("checked", "Calculated from the reviewed project total and unit count.", result.dependencies)
 
 
 def build_analysis(metrics, documents=None, property_type="multifamily"):
@@ -474,7 +488,7 @@ def build_analysis(metrics, documents=None, property_type="multifamily"):
         reviewed_contexts[path] = formula_context
 
     # A previously reported figure remains in the raw metrics for audit.
-    cost_per_unit = _project_cost_per_unit(facts)
+    cost_per_unit, unit_cost_check = _project_cost_per_unit(facts, property_type)
     if cost_per_unit:
         facts[cost_per_unit.path] = cost_per_unit
         reviewed_contexts[cost_per_unit.path] = cost_per_unit.identity.model_dump(
@@ -578,6 +592,7 @@ def build_analysis(metrics, documents=None, property_type="multifamily"):
             "return_schedule": schedule, "financing": financing,
             "findings": project_findings(metrics, documents),
             "return_crosscheck": project_return_crosscheck(metrics, documents),
+            "unit_cost_check": unit_cost_check,
             "questions": questions, "coverage": coverage, "review_coverage": review_coverage, "documents": documents,
             "unclassified_paths": sorted(p for p in flat if p not in REGISTRY)}
     analysis["readiness"] = review_readiness(analysis)
