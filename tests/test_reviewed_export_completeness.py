@@ -96,9 +96,17 @@ async def test_reviewed_records_round_trip_and_readback_rejects_dropped_fields(c
         for path in ("target_returns.net_irr", "project_details.entitlement_status"):
             assert (first_id, path) not in observed
 
-        sheet.delete_rows(observed[first_id, unit_path][0].row)
-        with pytest.raises(SurfaceMismatch, match=r"project_details\.unit_count"):
-            _read_xlsx_reviewed_details(workbook, summaries)
+        for cell in observed[first_id, unit_path]:
+            cell.value = None
+        with BytesIO() as incomplete:
+            workbook.save(incomplete)
+            incomplete.seek(0)
+            reread = load_workbook(incomplete, read_only=True, data_only=True)
+            try:
+                with pytest.raises(SurfaceMismatch, match=r"project_details\.unit_count"):
+                    _read_xlsx_reviewed_details(reread, summaries)
+            finally:
+                reread.close()
     finally:
         workbook.close()
 
