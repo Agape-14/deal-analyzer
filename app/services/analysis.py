@@ -267,6 +267,8 @@ def evidence_for(prov, documents):
     if page and prov.get("source_table_index"):
         item.update({"table_index": prov["source_table_index"], "table_row": prov.get("source_table_row"),
                      "table_column": prov.get("source_table_column"), "column_label": prov.get("source_column_label")})
+    if prov.get("source_cell_status") == "cached_formula":
+        item["value_basis"] = "Saved Excel formula result"
     return [item], "" if locator else "A page or spreadsheet cell citation is needed."
 
 

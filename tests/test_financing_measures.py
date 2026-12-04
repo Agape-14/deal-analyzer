@@ -170,21 +170,28 @@ async def test_pdf_financing_requires_one_measure_and_its_amount_in_each_quote(c
 
 
 @pytest.mark.asyncio
-async def test_approved_pdf_commitment_is_used_in_summary_and_exports(client):
+async def test_approved_pdf_commitment_is_used_in_summary_and_exports(client, tmp_path):
     import fitz
     import openpyxl
 
     from app.database import async_session
     from app.models import Deal, DealDocument
+    from app.services.document_context import sha256_file
 
     created = await client.post("/api/deals", json={"project_name": "Synthetic commitment"})
     deal_id = created.json()["id"]
     other = await client.post("/api/deals", json={"project_name": "Comparison"})
     quote = "Construction loan commitment: $19,800,000."
     draw_quote = "Construction loan draw: $5,000,000."
+    original = tmp_path / "commitment.pdf"
+    with fitz.open() as document:
+        page = document.new_page()
+        page.insert_text((72, 72), quote)
+        page.insert_text((72, 102), draw_quote)
+        document.save(original)
     async with async_session() as db:
-        doc = DealDocument(deal_id=deal_id, filename="commitment.pdf", file_path="commitment.pdf",
-                           file_sha256="d" * 64, page_count=1,
+        doc = DealDocument(deal_id=deal_id, filename=original.name, file_path=str(original),
+                           file_sha256=sha256_file(str(original)), page_count=1,
                            extracted_text=f"--- Page 1 ---\n{quote}\n{draw_quote}")
         db.add(doc)
         await db.commit()
@@ -199,6 +206,7 @@ async def test_approved_pdf_commitment_is_used_in_summary_and_exports(client):
     }]})
     assert imported.status_code == 200, imported.text
     draft = imported.json()
+    assert draft["draft"]["rows"][0]["evidence"]["source_pdf_status"] == "verified"
     before = (await client.get(url)).json()["analysis"]
     assert before["financing"]["measures"] == []
     approved = await client.post(f"{review}/approve", json={

@@ -23,12 +23,14 @@ type Row = {
   value: string | number;
   current: unknown;
   context_changed?: boolean;
+  recovered?: boolean;
   missing_context?: string[];
   issue: string;
   candidate_id?: string;
   candidate_issue?: string;
   evidence: { source_doc_id?: number; source_doc_name?: string; source_document_hash?: string; source_page?: number; source_sheet?: string; source_cell?: string; source_excerpt?: string; source_value_note?: string;
-    source_table_index?: number; source_table_row?: number; source_column_label?: string };
+    source_table_index?: number; source_table_row?: number; source_column_label?: string;
+    source_pdf_status?: string; source_pdf_note?: string; source_cell_status?: string; source_cell_note?: string };
   context: Record<string, string>;
 };
 
@@ -86,21 +88,34 @@ function display(value: unknown, unit: string) {
 }
 
 function needsAttention(row: Row) {
-  return Boolean(row.candidate_id || row.issue || row.context_changed || row.missing_context?.length || (row.current != null && row.current !== row.value));
+  return Boolean(row.candidate_id || row.issue || row.context_changed || row.missing_context?.length
+    || row.evidence.source_pdf_status === "unavailable" || row.evidence.source_cell_status === "extracted_cell"
+    || (row.current != null && row.current !== row.value));
 }
 
 function rowLabel(row: Row) {
   return row.label + (row.path.includes(".hold_scenario.") ? " (hold)" : row.path.includes(".sale_scenario.") ? " (sale)" : "");
 }
 
-function RowSourceDetails({ row, issue }: { row: Row; issue: string }) {
+export function RowSourceDetails({ row, issue }: { row: Row; issue: string }) {
   const location = row.evidence.source_page ? [
     `page ${row.evidence.source_page}`,
     row.evidence.source_table_index && `table ${row.evidence.source_table_index}, row ${row.evidence.source_table_row}`,
     row.evidence.source_column_label,
   ].filter(Boolean).join(" · ") : [row.evidence.source_sheet, row.evidence.source_cell].filter(Boolean).join(" ");
+  const checks = [
+    { kind: "Original PDF", status: row.evidence.source_pdf_status, note: row.evidence.source_pdf_note },
+    { kind: "Workbook cell", status: row.evidence.source_cell_status, note: row.evidence.source_cell_note },
+  ].filter(check => check.status || check.note);
+  const statusLabels: Record<string, string> = {
+    verified: "number verified", checked: "number checked", needs_review: "needs review", unavailable: "unavailable",
+    literal: "stored value checked", cached_formula: "saved formula result checked", extracted_cell: "extracted text only",
+    unsupported_formula: "formula needs review",
+  };
+  const flaggedOriginal = checks.some(check => ["needs_review", "unavailable", "unsupported_formula", "extracted_cell"].includes(check.status ?? ""));
 
   return <div className="space-y-1 break-words pl-5 text-muted-foreground">
+    {row.recovered && <p>Found by the missing-field scan.</p>}
     {issue && <p className="text-warning">{issue}</p>}
     {!issue && row.context_changed && <p className="text-warning">The proposed context differs from the saved context. Check the source before selecting this value.</p>}
     {!issue && !!row.missing_context?.length && <p className="text-warning">Confirm the {row.missing_context.join(", ")} before approving this return.</p>}
@@ -108,7 +123,11 @@ function RowSourceDetails({ row, issue }: { row: Row; issue: string }) {
     <p>{[row.evidence.source_doc_name, location].filter(Boolean).join(" · ")}</p>
     {row.evidence.source_excerpt && <blockquote className="border-l border-border pl-2">{row.evidence.source_excerpt}</blockquote>}
     {row.evidence.source_value_note && <p>{row.evidence.source_value_note}</p>}
-    {row.evidence.source_document_hash && row.evidence.source_doc_id && (row.candidate_id || (issue && row.evidence.source_page)) &&
+    {checks.map(check => <div key={check.kind}>
+      <p className="font-medium">{check.kind}{check.status ? ` · ${statusLabels[check.status] ?? check.status.replaceAll("_", " ")}` : ""}</p>
+      {check.note && <p>{check.note}</p>}
+    </div>)}
+    {row.evidence.source_document_hash && row.evidence.source_doc_id && (row.candidate_id || (issue && (row.evidence.source_page || row.evidence.source_sheet)) || flaggedOriginal) &&
       <a href={`/api/deals/documents/${row.evidence.source_doc_id}/file${row.evidence.source_page ? `#page=${row.evidence.source_page}` : ""}`}
         target="_blank" rel="noreferrer" className="inline-block text-primary underline">
         {row.evidence.source_page ? "Open original page" : "Download original"}
