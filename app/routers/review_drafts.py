@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
+from starlette.concurrency import run_in_threadpool
 
 from app.auth import current_user
 from app.database import get_db
@@ -21,16 +22,17 @@ from app.services.review_findings import FINDINGS_KEY, apply_findings, project_f
 from app.services.review_jobs import public_pipeline
 from app.services.review_drafts import (
     ATTEMPT_KEY, DRAFT_KEY, MAX_RESULT_BYTES, ReviewError, ReviewResult, apply_rows, codex_packet,
-    draft_record, draft_view, finding_value_options, load_documents, package_identity, review_packet,
+    draft_record, draft_view, finding_value_options, load_documents, package_identity, review_draft_record, review_packet,
 )
 
 router = APIRouter(dependencies=[Depends(require_analyst)])
 
 
-def _public_draft(deal, docs):
+async def _public_draft(deal, docs):
     job = deal.review_job
     status = public_pipeline(deal) if job and job.mode == "openai" else {}
-    return {**draft_view(deal, docs), "job": {"status": job.status, "error": status.get("error")} if status else None}
+    draft = await run_in_threadpool(draft_view, deal, docs)
+    return {**draft, "job": {"status": job.status, "error": status.get("error")} if status else None}
 
 
 @router.get("/{deal_id}/review/packet")
@@ -51,7 +53,7 @@ async def download_packet(deal_id: int, db: AsyncSession = Depends(get_db)):
 async def get_draft(deal_id: int, response: Response, db: AsyncSession = Depends(get_db)):
     deal = await get_deal(deal_id, db)
     response.headers["Cache-Control"] = "private, no-store"
-    return _public_draft(deal, await load_documents(db, deal.id))
+    return await _public_draft(deal, await load_documents(db, deal.id))
 
 
 @router.post("/{deal_id}/review/draft")
@@ -69,9 +71,10 @@ async def import_draft(deal_id: int, request: Request, db: AsyncSession = Depend
     docs = await load_documents(db, deal.id)
     if result.package_id != package_identity(deal, docs):
         raise HTTPException(409, "This result is for a different or older source package. Download a new packet.")
-    deal.metrics = {**(deal.metrics or {}), DRAFT_KEY: draft_record(result, "codex")}
+    draft = await run_in_threadpool(review_draft_record, deal, docs, result, "codex")
+    deal.metrics = {**(deal.metrics or {}), DRAFT_KEY: draft}
     await db.commit()
-    return _public_draft(deal, docs)
+    return await _public_draft(deal, docs)
 
 
 class ReviewApproval(BaseModel):
@@ -89,7 +92,8 @@ async def _current_approval_draft(deal_id, approval, db):
     if deal.revision != approval.expected_revision:
         raise HTTPException(409, "The deal changed. Reload the review before applying values.")
     docs = await load_documents(db, deal.id)
-    return deal, docs, draft_view(deal, docs)["draft"]
+    view = await run_in_threadpool(draft_view, deal, docs)
+    return deal, docs, view["draft"]
 
 
 def _published_return(analysis, key):
@@ -134,7 +138,7 @@ async def approve_draft(deal_id: int, approval: ReviewApproval, db: AsyncSession
     actor = (current_user(request) or {}).get("u") if request is not None else None
     counts = _stage_draft_approval(deal, docs, draft, approval, actor or "Analyst")
     await _commit_review(db, "The deal changed. Reload the review before applying values.")
-    return {**_public_draft(deal, docs), **counts}
+    return {**(await _public_draft(deal, docs)), **counts}
 
 
 def _prepare_draft_approval(deal, docs, draft, approval, actor, *, finding_decision=None):
@@ -213,7 +217,10 @@ def _stage_draft_approval(deal, docs, draft, approval, actor, *, finding_decisio
     if remaining or remaining_coverage or remaining_findings or remaining_check:
         updated = result.model_copy(update={"package_id": new_package_id, "facts": remaining,
             "coverage": remaining_coverage, "findings": remaining_findings, "return_crosscheck": remaining_check})
-        metrics[DRAFT_KEY] = draft_record(updated, record["provider"], record.get("usage"))
+        metrics[DRAFT_KEY] = draft_record(
+            updated, record["provider"], record.get("usage"),
+            recovered_paths=set(record.get("recovered_paths", ())) - paths,
+        )
     attempt = metrics.get(ATTEMPT_KEY) or {}
     if attempt.get("completed") and attempt.get("package_id") == result.package_id:
         metrics[ATTEMPT_KEY] = {**attempt, "package_id": new_package_id}
@@ -241,7 +248,7 @@ async def get_finding_options(deal_id: int, finding_id: str, response: Response,
     deal = await get_deal(deal_id, db)
     docs = await load_documents(db, deal.id)
     finding = _find_finding(deal.metrics or {}, document_manifest(docs), finding_id)
-    draft = draft_view(deal, docs)["draft"] if finding["kind"] == "conflict" else None
+    draft = (await run_in_threadpool(draft_view, deal, docs))["draft"] if finding["kind"] == "conflict" else None
     response.headers["Cache-Control"] = "private, no-store"
     return {"revision": deal.revision, **finding_value_options(finding, draft)}
 
@@ -281,7 +288,7 @@ async def resolve_finding(deal_id: int, finding_id: str, data: FindingDecision, 
     if data.action == "apply_value":
         if not (data.draft_id and data.candidate_id):
             raise HTTPException(422, "Select a checked value from the current review.")
-        draft = draft_view(deal, docs)["draft"]
+        draft = (await run_in_threadpool(draft_view, deal, docs))["draft"]
         if not draft or draft["stale"] or draft["id"] != data.draft_id:
             raise HTTPException(409, "This review changed. Reload the available choices.")
         options = finding_value_options(before, draft)
@@ -310,7 +317,9 @@ async def resolve_finding(deal_id: int, finding_id: str, data: FindingDecision, 
     # unapplied values forward with their unchanged source checks.
     if pending.get("package_id") == previous_package:
         updated = ReviewResult.model_validate({**pending, "package_id": new_package})
-        metrics[DRAFT_KEY] = draft_record(updated, draft["provider"], draft.get("usage"))
+        metrics[DRAFT_KEY] = draft_record(
+            updated, draft["provider"], draft.get("usage"), recovered_paths=draft.get("recovered_paths", ()),
+        )
     attempt = metrics.get(ATTEMPT_KEY) or {}
     if attempt.get("completed") and attempt.get("package_id") == previous_package:
         metrics[ATTEMPT_KEY] = {**attempt, "package_id": new_package}

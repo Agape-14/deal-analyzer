@@ -11,6 +11,7 @@ import type { AnalysisQuestion, DealDetail } from "@/lib/types";
 import { FactEvidence, factValue } from "./accepted-summary";
 import { ReadinessChecks } from "./review-coverage";
 import { SourceFindings } from "./source-findings";
+import { FactScopeContext } from "./fact-scope-context";
 
 export function AnalysisQuestions({ deal }: { deal: DealDetail }) {
   const questions = deal.analysis?.questions ?? [];
@@ -56,6 +57,7 @@ function QuestionCard({ question, deal }: { question: AnalysisQuestion; deal: De
         const label = fact?.label ?? issue.path.split(".").pop()?.replaceAll("_", " ") ?? "Value";
         return <div key={issue.path} className="rounded-lg border border-border p-4"><label className="text-sm font-medium" htmlFor={`${question.id}-${issue.path}`}>{label}{fact && fact.identity.unit !== "text" ? ` (${fact.identity.unit})` : ""}</label><p className="mt-1 text-sm text-muted-foreground">{issue.reason}</p>
           {editing ? issue.path === "target_returns.primary_strategy" ? <select id={`${question.id}-${issue.path}`} value={values[issue.path]} onChange={e => setValues({ ...values, [issue.path]: e.target.value })} required className="mt-2 w-full rounded-md border bg-background p-2"><option value="">Choose strategy</option><option value="hold">Long-term hold</option><option value="sale">Sale</option><option value="hold_with_sale_option">Hold with optional sale</option></select> : <input id={`${question.id}-${issue.path}`} className="mt-2 w-full rounded-md border bg-background p-2 text-sm" required value={values[issue.path]} onChange={e => setValues({ ...values, [issue.path]: e.target.value })} /> : <p className="mt-2 text-sm">Reported: {factValue(fact, true)}</p>}
+          <FactScopeContext fact={fact} />
           <FactEvidence fact={fact} />
         </div>;
       })}

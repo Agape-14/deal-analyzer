@@ -57,6 +57,8 @@ def source_reference(evidence):
             source += f", {item['sheet']}"
         if item.get("cell"):
             source += f" {item['cell']}"
+        if item.get("value_basis"):
+            source += f" ({item['value_basis']})"
         parts.append(source)
     return " · ".join(dict.fromkeys(parts))
 

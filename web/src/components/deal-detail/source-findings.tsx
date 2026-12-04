@@ -7,8 +7,9 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { api } from "@/lib/api";
 import { useCurrentUser } from "@/lib/auth-client";
-import type { DealDetail, FindingValue, SourceFinding } from "@/lib/types";
+import type { AnalysisFact, DealDetail, FindingValue, SourceFinding } from "@/lib/types";
 import { EvidenceViewer } from "./evidence-viewer";
+import { FindingScopeContext } from "./fact-scope-context";
 import { ReviewSelectionActions, type ReviewSelection } from "./review-selection-preview";
 
 type FindingResolution = { revision: number; findings: SourceFinding[] };
@@ -51,20 +52,24 @@ export function SourceFindings({ deal }: { deal: DealDetail }) {
   return (
     <section id="source-findings" aria-label="Source findings" className="scroll-mt-20 space-y-3">
       <h3 className="text-base font-semibold">Source findings</h3>
+      <p className="text-sm text-muted-foreground">Compare the field context with each cited passage. Check document dates in the original; an amendment can update only some deal figures.</p>
       {findings.map(finding => (
         <FindingCard key={`${deal.revision}-${finding.id}`} finding={finding} dealId={deal.id}
+          facts={committed ? undefined : deal.analysis?.facts} scopePending={Boolean(committed)}
           revision={revision} canEdit={isAnalyst} onSaved={result => setSaved({ ...result, dealId: deal.id })} />
       ))}
     </section>
   );
 }
 
-function FindingCard({ finding, dealId, revision, canEdit, onSaved }: {
+function FindingCard({ finding, dealId, revision, canEdit, onSaved, facts, scopePending }: {
   finding: SourceFinding;
   dealId: number;
   revision?: number;
   canEdit: boolean;
   onSaved: (result: FindingResolution) => void;
+  facts?: Record<string, AnalysisFact>;
+  scopePending: boolean;
 }) {
   const router = useRouter();
   const choiceId = useId();
@@ -137,9 +142,14 @@ function FindingCard({ finding, dealId, revision, canEdit, onSaved }: {
         <span className={finding.status === "needs_review" || finding.kind === "conflict" && finding.status === "current" ? "text-xs text-warning" : "text-xs text-muted-foreground"}>{title}</span>
       </div>
       <p className="text-sm text-muted-foreground">{finding.detail}</p>
-      <div className="flex flex-wrap gap-2">
+      <FindingScopeContext finding={finding} facts={facts} pending={scopePending} />
+      <div className="grid gap-2 md:grid-cols-2">
         {finding.evidence.map((source, index) => (
-          <EvidenceViewer key={`${source.document_id}-${source.page}-${index}`} source={source} />
+          <div key={`${source.document_id}-${source.page}-${index}`} className="min-w-0 space-y-2 rounded-md bg-muted/30 p-3 text-xs">
+            <EvidenceViewer source={source} />
+            {source.excerpt ? <blockquote className="whitespace-pre-wrap break-words border-l-2 border-border pl-2">{source.excerpt}</blockquote>
+              : <p className="text-muted-foreground">No quote recorded. Open the original to check this source&apos;s scope.</p>}
+          </div>
         ))}
       </div>
       {finding.decision && (

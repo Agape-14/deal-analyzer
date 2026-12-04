@@ -72,6 +72,15 @@ expected value/context/evidence labels for accepted facts. It evaluates saved
 analysis inputs; it does not certify a fresh extraction or prove that someone
 actually performed the attested review.
 
+For a fresh extraction check, export the current review packet from the private
+case and generate a new result through the normal Codex or authorized API
+workflow. Run `python scripts/evaluate_review_result.py --help` for the private
+snapshot and answer-key inputs. The evaluator subjects the result to the same
+draft checks as the app and reports missed facts, incorrect approvals and
+value, scope, or citation mismatches. It reads the originals and deal record
+without calling a provider or approving changes. Keep the private copies,
+expected labels, and generated results out of Git and hosted CI.
+
 Create private cases independently from source documents. Cover clean PDF,
 scanned/OCR PDF, missing pages, workbook formulas and external dependencies,
 duplicate/superseded sources, conflicting classes, debt phases, liquidity/fees,

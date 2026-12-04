@@ -1,12 +1,13 @@
 """Persist a single paid attempt before contacting OpenAI."""
 from sqlalchemy import update
+from starlette.concurrency import run_in_threadpool
 
 from app.config import openai_review_configured
 from app.database import async_session
 from app.models import Deal, ReviewJob
 from app.services.openai_review import review_with_credits
 from app.services.review_drafts import (
-    ATTEMPT_KEY, DRAFT_KEY, ReviewError, draft_record, load_documents, package_identity, review_packet,
+    ATTEMPT_KEY, DRAFT_KEY, ReviewError, load_documents, package_identity, review_draft_record, review_packet,
 )
 from app.services.review_jobs import utcnow
 
@@ -60,8 +61,9 @@ async def run_credit_review(job):
         metrics = deal.metrics or {}
         if metrics.get(DRAFT_KEY) != draft_at_start:
             raise ReviewError("A newer review draft is already available in Documents.")
+        draft = await run_in_threadpool(review_draft_record, deal, docs, result, "openai", usage)
         deal.metrics = {
-            **metrics, DRAFT_KEY: draft_record(result, "openai", usage),
+            **metrics, DRAFT_KEY: draft,
             ATTEMPT_KEY: {"package_id": result.package_id, "completed": True},
         }
         await db.commit()

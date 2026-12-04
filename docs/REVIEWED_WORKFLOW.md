@@ -2,6 +2,18 @@
 
 Start a deal by uploading up to ten PDF, Excel or CSV documents. The first filename supplies a temporary title when no name is entered. Explicit, unambiguous project, sponsor, city, state and property-type labels can fill details automatically. Conflicting labels and unsupported details stay visible; user edits take precedence. Retry uses the same request id and reuses identical files.
 
+Codex imports and API reviews run the same checks before the existing approval
+step. A local search recovers clearly labeled unit counts, project totals, and
+minimum commitments missed by the first review. Recovered values must pass the
+same checks as any other proposal. Repeated figures are assessed against their
+applicable source, period, and investor class.
+
+Numeric PDF evidence is checked against the pinned original and visible page.
+Workbook checks read the original cell and label saved formula results. Broken,
+external, uncached, or untraceable formula dependencies leave the affected field
+in review. Supported values stay grouped for bulk approval. Questions and the
+draft show cited exceptions and the scope of each proposed value.
+
 Summary shows accepted facts, evidence coverage and the next material questions. Unresolved capital terms are collapsed. Questions groups related issues into decisions. Documents retains the originals and allows explicit active, alternative and superseded source choices. Analysis contains editable deal details, reported metrics, optional projections and history.
 
 The evidence assistant renders financial statements from current accepted facts and canonical headline returns. It uses no language-model provider, never takes financial claims from conversation history, preserves known class/basis/scenario/phase/period labels and links source documents. Earlier replies are retained as collapsed archived answers when their analysis revision changes. It is a factual lookup and explanation tool, not an open-ended investment recommendation generator.

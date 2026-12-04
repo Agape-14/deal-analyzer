@@ -14,19 +14,23 @@ from app.services.analysis_store import document_manifest
 from app.services.data_integrity import is_path_locked, now_iso
 from app.services.document_context import documents_fingerprint
 from app.services.document_versions import document_payloads, review_documents
+from app.services.pdf_evidence_validation import verify_pdf_number
 from app.services.source_evidence import fact_scope_error, fresh_audit_evidence, normalized_text, numeric_quote_error
 from app.services.review_coverage import GROUP_LABELS, GROUP_REVIEWS_KEY, source_reading
 from app.services.review_findings import SourceFinding, finding_rows, findings_output_schema
+from app.services.review_gap_scan import recover_labeled_facts
 from app.services.review_pdf_tables import table_fact_evidence, table_locators, table_number_warning
 from app.services.review_readiness import RETURN_CONTEXT
 from app.services.return_crosscheck import (CROSSCHECK_KEY, ReturnCrosscheckInput, checked_return_crosscheck,
                                             project_return_crosscheck, return_crosscheck_output_schema)
 from app.services.return_schedules import active_sources_fingerprint
+from app.services.workbook_cell_evidence import WorkbookCellEvidence
 
 DRAFT_KEY = "_review_draft"
 ATTEMPT_KEY = "_credit_review_attempt"
 MAX_RESULT_BYTES = 512_000
 FIELDS = {path: spec for path, spec in REGISTRY.items() if spec[0] != "waterfall_tiers"}
+MAX_FACTS = 2 * len(FIELDS)
 DIMENSIONS = ("scenario", "investor_class", "basis", "debt_phase", "period", "currency")
 COST_MAGNITUDE_PATHS = {
     "financial_projections.hard_costs", "financial_projections.soft_costs",
@@ -60,6 +64,11 @@ for the same path. Compare capital sources against project cost and check whethe
 differences come from dates, financing phases, currencies, or scopes. Verify that
 each quoted figure has the right label and unit, especially investor versus project
 returns, projected versus actual results, and annual versus period distributions.
+Check which terms an addendum actually revises before applying it. Use older
+sources for terms the addendum leaves in effect, and keep distinct periods and
+scenarios separate. A share price alone does not establish a minimum commitment.
+If two statements disagree on a date or term, cite both in a finding and preserve
+the precision they agree on, such as the year when the quarters differ.
 Use these checks to catch misclassification. Do not calculate or substitute
 missing figures, take uncached spreadsheet formulas as values, or combine figures
 for different scenarios, periods, investor classes, or debt phases. Omit any
@@ -122,7 +131,7 @@ class GroupCoverage(BaseModel):
 class ReviewResult(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     package_id: str = Field(pattern=r"^[0-9a-f]{64}$")
-    facts: list[ReviewFact] = Field(max_length=2 * len(FIELDS))
+    facts: list[ReviewFact] = Field(max_length=MAX_FACTS)
     coverage: list[GroupCoverage] = Field(default_factory=list, max_length=4)
     findings: list[SourceFinding] = Field(default_factory=list, max_length=20)
     return_crosscheck: ReturnCrosscheckInput | None = None
@@ -217,6 +226,7 @@ def _workbook_cost_magnitude(fact, unit):
     return (
         bool(fact.source_sheet and fact.source_cell)
         and unit == "currency"
+        and fact.path != "construction_costs.interim_noi_adjustment"
         and (fact.path.startswith("construction_costs.") or fact.path in COST_MAGNITUDE_PATHS)
     )
 
@@ -224,6 +234,7 @@ def _workbook_cost_magnitude(fact, unit):
 def _pdf_ocr_cost_page(fact, unit, documents):
     if (
         fact.source_page is None or unit != "currency"
+        or fact.path == "construction_costs.interim_noi_adjustment"
         or not (fact.path.startswith("construction_costs.") or fact.path in OCR_COST_MAGNITUDE_PATHS)
     ):
         return False
@@ -238,7 +249,36 @@ def _pdf_ocr_cost_page(fact, unit, documents):
     )
 
 
-def validate_rows(deal, docs, result):
+def _original_source_check(fact, unit, source, citation, cell_text, workbook):
+    if source is None:
+        return ""
+    if fact.source_sheet and fact.source_cell:
+        details, issue = workbook.check(
+            source, fact.source_sheet, fact.source_cell, value=fact.value, unit=unit,
+            allow_cost_magnitude=_workbook_cost_magnitude(fact, unit),
+        )
+        citation.update(details)
+        return issue
+    if fact.source_page is None or unit == "text":
+        return ""
+    grouped_cost = citation.get("source_value_note") == OCR_GROUPED_COST_NOTE
+    original = verify_pdf_number(
+        source, {**citation, "source_cell_text": cell_text}, fact.value, field_path=fact.path, unit=unit,
+        allow_grouped_cost=grouped_cost, allow_cost_magnitude=grouped_cost,
+    )
+    status, detail = original["status"], original["detail"]
+    if status == "not_applicable":
+        return ""
+    citation.update(source_pdf_status=status, source_pdf_note=detail)
+    if status == "needs_review":
+        return detail
+    raw_hash = source.file_sha256 or (source.extraction_quality or {}).get("file_sha256") or ""
+    if status == "unavailable" and re.fullmatch(r"[0-9a-f]{64}", raw_hash, re.I):
+        return detail
+    return ""
+
+
+def validate_rows(deal, docs, result, *, recovered_paths=()):
     manifest = document_manifest(docs)
     sources = review_documents(docs)
     sources_by_id = {source.id: source for source in sources}
@@ -246,6 +286,7 @@ def validate_rows(deal, docs, result):
     current = flatten(metrics)
     current_contexts = metrics.get("_fact_context") or {}
     rows = []
+    workbook = WorkbookCellEvidence()
     for fact in result.facts:
         path = fact.path
         unit, label = FIELDS.get(path, ("", path))
@@ -262,6 +303,8 @@ def validate_rows(deal, docs, result):
         issue = _row_issue(fact, unit, citation, source_issue or cell_issue, context, metrics, current,
                            ocr_cost_page=_pdf_ocr_cost_page(fact, unit, sources), cited_cell=cell_text)
         issue = issue or table_number_warning(fact, source_doc)
+        if not issue:
+            issue = _original_source_check(fact, unit, source_doc, citation, cell_text, workbook)
         saved = next(iter(current.get(path, [])), None)
         saved_context = current_contexts.get(path) or {}
         context_changed = any(saved_context.get(key) != context.get(key) for key in DIMENSIONS)
@@ -272,7 +315,7 @@ def validate_rows(deal, docs, result):
                                if getattr(proposed_identity, key).casefold() in {"", "unspecified", "unknown"}]
         rows.append({"path": path, "label": label, "unit": unit, "value": value,
                      "current": saved, "context_changed": saved is not None and context_changed,
-                     "missing_context": missing_context,
+                     "missing_context": missing_context, "recovered": path in recovered_paths,
                      "evidence": citation, "context": context, "issue": issue})
     _annotate_conflict_candidates(rows, metrics)
     return rows
@@ -372,9 +415,25 @@ def _row_issue(fact, unit, citation, source_issue, context, metrics, current, *,
     return error or fact_scope_error(path, dimensions, citation)
 
 
-def draft_record(result, provider, usage=None):
+def draft_record(result, provider, usage=None, *, recovered_paths=()):
     payload = result.model_dump()
-    return {"id": digest(payload), "provider": provider, "result": payload, "usage": usage}
+    record = {"id": digest(payload), "provider": provider, "result": payload, "usage": usage}
+    if recovered_paths:
+        record["recovered_paths"] = sorted(set(recovered_paths))
+    return record
+
+
+def review_draft_record(deal, docs, result, provider, usage=None):
+    """Use the same local gap check for imported and paid reviews."""
+    existing = {path for path, values in flatten(deal.metrics or {}).items()
+                if any(value is not None and value != "" for value in values)}
+    existing.update(fact.path for fact in result.facts)
+    recovered = recover_labeled_facts(review_documents(docs), existing, deal.property_type)
+    if recovered and len(result.facts) + len(recovered) <= MAX_FACTS:
+        facts = [*result.facts, *(ReviewFact.model_validate(row) for row in recovered)]
+        result = result.model_copy(update={"facts": facts})
+        return draft_record(result, provider, usage, recovered_paths=[row["path"] for row in recovered])
+    return draft_record(result, provider, usage)
 
 
 def coverage_rows(docs, result):
@@ -401,7 +460,7 @@ def draft_view(deal, docs):
         return {"draft": None, "revision": deal.revision}
     result = ReviewResult.model_validate(draft["result"])
     stale = result.package_id != package_identity(deal, docs)
-    rows = [] if stale else validate_rows(deal, docs, result)
+    rows = [] if stale else validate_rows(deal, docs, result, recovered_paths=draft.get("recovered_paths", ()))
     findings, return_check = [], None
     if not stale and (result.findings or result.return_crosscheck is not None):
         manifest = document_manifest(docs)
@@ -504,6 +563,7 @@ def apply_rows(deal, docs, rows, coverage=None):
                 "source_doc_id", "source_doc_name", "source_page", "source_sheet", "source_cell", "source_range",
                 "source_excerpt", "source_document_hash", "verification_source", "source_value_note",
                 "source_table_index", "source_table_row", "source_table_column", "source_column_label",
+                "source_pdf_status", "source_pdf_note", "source_cell_status", "source_cell_note",
             }
             checked_at = now_iso()
             provenance[path] = {
