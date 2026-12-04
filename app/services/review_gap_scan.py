@@ -27,6 +27,8 @@ _LABEL = re.compile(
 )
 _INTEGER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 _COUNT = re.compile(rf"({_INTEGER})(?:\s+units)?", re.IGNORECASE)
+_UNIT_TOTAL_AFTER_VALUE = re.compile(rf"[-–—•]?\s*({_INTEGER})\s+units\s+total", re.IGNORECASE)
+_UNITS_AND_BEDROOMS = re.compile(rf"[-–—•]?\s*({_INTEGER})\s+units,\s+{_INTEGER}\s+bedrooms", re.IGNORECASE)
 _MONEY = re.compile(rf"(?:(USD|\$)\s*)?({_INTEGER}(?:\.\d{{1,2}})?)(?:\s*(USD))?", re.IGNORECASE)
 _SHEET_HEADER = re.compile(r"^--- Sheet: (.+) ---$")
 _CELL = re.compile(r"([A-Z]{1,3}[1-9]\d*)=(.*)")
@@ -53,7 +55,7 @@ def _number(path, text, *, explicit_currency=False):
     return (value, "USD") if 0 <= value < 1_000_000_000_000 else None
 
 
-def _pdf_candidates(document, missing):
+def _pdf_candidates(document, missing, *, check_residential_summary=False):
     for table in (document.extraction_quality or {}).get("pdf_tables") or []:
         quotes = {item["row"]: item["text"] for item in table["review_rows"]}
         for index, cells in enumerate(table["rows"], 1):
@@ -86,6 +88,14 @@ def _pdf_candidates(document, missing):
             continue
         lines = [" ".join(raw_line.split()) for raw_line in body.splitlines() if raw_line.strip()]
         for index, line in enumerate(lines):
+            if 8 <= len(line) <= 1500 and (check_residential_summary or _COUNT_PATH in missing):
+                headline = _UNITS_AND_BEDROOMS.fullmatch(line)
+                if not headline and _COUNT_PATH in missing:
+                    headline = _UNIT_TOTAL_AFTER_VALUE.fullmatch(line)
+                if headline and (result := _number(_COUNT_PATH, headline[1])):
+                    yield {"path": _COUNT_PATH, "value": result[0], "currency": None,
+                           "source_doc_id": document.id, "source_page": page, "source_excerpt": line}
+                    continue
             quote = line
             match = _LABEL.fullmatch(line)
             if not match and index + 1 < len(lines):
@@ -132,16 +142,21 @@ def recover_labeled_facts(documents, existing_paths, property_type):
     missing = _PATHS.difference(existing_paths)
     if "deal_structure.total_project_cost" in existing_paths:
         missing.discard(_COST_PATH)
+    # Some older residential deals were filed as "other". An explicit unit
+    # and bedroom headline identifies the count without changing the deal type.
+    check_residential_summary = property_type == "other" and _COUNT_PATH in missing
     if property_type not in {"multifamily", "mixed-use", "development"}:
         missing.discard(_COUNT_PATH)
-    if not missing or sum(len(doc.extracted_text or "") for doc in documents) > _MAX_TEXT:
+    if (not missing and not check_residential_summary) or sum(
+        len(doc.extracted_text or "") for doc in documents
+    ) > _MAX_TEXT:
         return []
 
     unique = defaultdict(dict)
     for document in documents:
         name = document.filename.lower()
         if name.endswith(".pdf"):
-            candidates = _pdf_candidates(document, missing)
+            candidates = _pdf_candidates(document, missing, check_residential_summary=check_residential_summary)
         elif name.endswith((".xlsx", ".xlsm")):
             candidates = _workbook_candidates(document, missing)
         else:
