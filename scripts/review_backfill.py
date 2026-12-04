@@ -290,7 +290,11 @@ async def _save_deal(db, item, deal, docs, summary, plan_hash, report):
             if preserved_is_current:
                 kept = ReviewResult.model_validate(preserved_draft["result"]).model_copy(
                     update={"package_id": package_identity(deal, docs)})
-                preserved_draft = draft_record(kept, preserved_draft["provider"], preserved_draft.get("usage"))
+                preserved_draft = draft_record(
+                    kept, preserved_draft["provider"], preserved_draft.get("usage"),
+                    recovered_paths=preserved_draft.get("recovered_paths", ()),
+                    second_pass_ids=preserved_draft.get("second_pass_ids", ()),
+                )
             deal.metrics = {**deal.metrics, DRAFT_KEY: preserved_draft}
     remaining = copy.deepcopy((deal.metrics or {}).get(DRAFT_KEY))
     remaining_is_current = (
@@ -312,9 +316,12 @@ async def _save_deal(db, item, deal, docs, summary, plan_hash, report):
         updated = ReviewResult.model_validate(remaining["result"]).model_copy(
             update={"package_id": package_identity(deal, docs)},
         )
-        rows = validate_rows(deal, docs, updated)
+        recovered_paths = remaining.get("recovered_paths", ())
+        second_pass_ids = remaining.get("second_pass_ids", ())
+        rows = validate_rows(deal, docs, updated, recovered_paths=recovered_paths, second_pass_ids=second_pass_ids)
         deal.metrics = {**(deal.metrics or {}), DRAFT_KEY: draft_record(
             updated, remaining["provider"], remaining.get("usage"),
+            recovered_paths=recovered_paths, second_pass_ids=second_pass_ids,
         )}
         summary["remaining_review_rows"] = len(rows)
         summary["remaining_review_blocked"] = [{"path": row["path"], "issue": row["issue"]}

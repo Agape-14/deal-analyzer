@@ -34,6 +34,7 @@ _MONTH_NAMES = {key: month for month in _MONTHS for key in (month.lower(), month
 _MONTH_NAMES["sept"] = "September"
 _ESTIMATED_DATE = re.compile(r"(?:" + "|".join(_MONTHS) + r") 20[0-9]{2} \(estimated\)")
 _YEAR = re.compile(r"20[0-9]{2}")
+_MAX_LABEL_ANCHORS = 16
 _MAX_TENTATIVE_PAGES = 8
 _MAX_PACKAGE_TEXT = 4_000_000
 _MAX_RECOVERED_DATES = 3
@@ -60,17 +61,23 @@ def _timeline_completion(snapshot, page):
     words, _, _, _, rotation = snapshot
     if rotation:
         return None
-    title_lines = (_line(word, words) for word in words if _lexical(word[4]) == "timeline")
+    title_anchors = [word for word in words if _lexical(word[4]) == "timeline"]
+    if len(title_anchors) > _MAX_LABEL_ANCHORS:
+        return None
+    title_lines = (_line(word, words) for word in title_anchors)
     titles = [line for line in title_lines if _line_label(line) in _TIMELINE_TITLES]
     if len(titles) != 1:
         return None
     [title] = titles
     title_bottom = max(word[3] for word in title)
 
-    event_lines = (
-        _line(word, words) for word in words
+    event_anchors = [
+        word for word in words
         if word[1] > title_bottom and _lexical(word[4]) == "complete"
-    )
+    ]
+    if len(event_anchors) > _MAX_LABEL_ANCHORS:
+        return None
+    event_lines = (_line(word, words) for word in event_anchors)
     events = [
         line for line in event_lines
         if tuple(_lexical(item[4]) for item in line[-2:]) == _COMPLETION_WORDS

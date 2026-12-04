@@ -13,7 +13,7 @@ from app.services.pdf_timeline_evidence import (
 
 
 def _timeline_pdf(*, month="MAY", month_y=307, month_hidden=False, next_year="2038", second_month=None,
-                  title="TIMELINE (EST.)", rotation=0):
+                  title="TIMELINE (EST.)", rotation=0, repeated_label=None):
     with fitz.open() as pdf:
         page = pdf.new_page()
         page.insert_text((57, 70), title, fontsize=16)
@@ -26,6 +26,9 @@ def _timeline_pdf(*, month="MAY", month_y=307, month_hidden=False, next_year="20
         if second_month:
             page.insert_text((159, month_y), second_month, fontsize=14)
         page.insert_text((205, 307), COMPLETION_QUOTE, fontsize=15)
+        if repeated_label:
+            for index in range(17):
+                page.insert_text((57 + index % 8 * 56, 535 + index // 8 * 17), repeated_label, fontsize=9)
         page.set_rotation(rotation)
         overview = pdf.new_page()
         overview.insert_text((57, 70), "Construction is scheduled to begin in October 2032.", fontsize=12)
@@ -66,6 +69,8 @@ def test_timeline_recovery_reads_the_labeled_year_band_and_keeps_estimate_contex
     {"next_year": "After"},
     {"title": "Other construction milestones"},
     {"rotation": 90},
+    {"repeated_label": "Timeline"},
+    {"repeated_label": "Complete"},
 ])
 def test_timeline_recovery_rejects_ambiguous_or_unverified_layouts(tmp_path, changes):
     source = _source(tmp_path, _timeline_pdf(**changes))

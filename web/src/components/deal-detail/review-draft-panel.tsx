@@ -375,13 +375,22 @@ export function ReviewDraftPanel({ dealId, revision, refreshKey, source }: {
 
   function renderConflict({ path, rows, actionable }: (typeof conflictGroups)[number]) {
     const first = rows[0];
+    const options = rows.filter(row => row.candidate_issue === "");
+    const evidence = options[0]?.evidence;
+    let groupLabel = "source options";
+    if (options.length > 1) groupLabel = "conflicting values";
+    else if (options.length === 1 && rows.some(row => row.candidate_issue) && (
+      evidence?.source_pdf_status === "verified"
+      || evidence?.source_cell_status === "literal"
+      || evidence?.source_cell_status === "cached_formula"
+    )) groupLabel = "verified replacement";
     const selectedCandidate = candidateChoices.get(path);
-    const choice = rows.find(row => row.candidate_id === selectedCandidate && row.candidate_issue === "")?.candidate_id;
+    const choice = options.find(row => row.candidate_id === selectedCandidate)?.candidate_id;
     const name = `${pasteId}-candidate-${path}`;
     const sharedIssue = first.candidate_issue && rows.every(row => row.candidate_issue === first.candidate_issue)
       ? first.candidate_issue : "";
     return <fieldset key={path} className="space-y-2 rounded-lg border border-border/70 p-3 text-xs" disabled={working}>
-      <legend className="px-1 text-sm font-medium">{rowLabel(first)} {actionable ? "conflicting values" : "source options"}</legend>
+      <legend className="px-1 text-sm font-medium">{rowLabel(first)} {groupLabel}</legend>
       {first.current != null && <p className="text-muted-foreground">Saved value {display(first.current, first.unit)}.</p>}
       {sharedIssue && <p className="text-warning">{sharedIssue}</p>}
       <div className="grid gap-2 sm:grid-cols-2">
