@@ -100,6 +100,7 @@ export const ALL_ROWS: MetricRow[] = [
   { key: "construction_type", path: "metrics.project_details.construction_type", label: "Construction", format: "text", direction: "none", group: "Project" },
   { key: "entitlement_status", path: "metrics.project_details.entitlement_status", label: "Entitlement", format: "text", direction: "none", group: "Project" },
   { key: "total_project_cost", path: "metrics.deal_structure.total_project_cost", label: "Total Project Cost", format: "money", direction: "none", group: "Project" },
+  { key: "total_project_cost_per_unit", path: "metrics.construction_costs.total_project_cost_per_unit", label: "Project Cost per Unit", format: "money", direction: "none", group: "Project" },
   { key: "total_equity_required", path: "metrics.deal_structure.total_equity_required", label: "Total Equity Required", format: "money", direction: "none", group: "Project" },
 
   // Risk & underwriting
@@ -188,6 +189,12 @@ export const PRESETS: Preset[] = [
     ]),
   },
   {
+    key: "project-cost",
+    label: "Project & cost",
+    description: "Reviewed unit count, total project cost, and cost per unit.",
+    rows: rows(["unit_count", "total_project_cost", "total_project_cost_per_unit"]),
+  },
+  {
     key: "risk",
     label: "Risk profile",
     description: "Downside indicators and risk-category scores.",
@@ -259,6 +266,13 @@ export const PRESETS: Preset[] = [
 /* --- tiny helpers for retrieving / formatting values (shared) --- */
 
 export function getValueAt(deal: DealDetail, path: string): unknown {
+  if (path === "metrics.deal_structure.total_project_cost") {
+    const fundingTotal = deal.metrics?.deal_structure?.total_project_cost;
+    if (fundingTotal != null) return fundingTotal;
+    if (deal.analysis?.facts["deal_structure.total_project_cost"]?.state === "disputed") return null;
+    // Compare supplies only accepted metrics. The budget may have the only reviewed total.
+    return deal.metrics?.construction_costs?.total_project_cost ?? null;
+  }
   const parts = path.split(".");
   let cur: unknown = deal;
   for (const p of parts) {

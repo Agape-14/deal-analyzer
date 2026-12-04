@@ -55,17 +55,46 @@ def test_recovery_uses_adjacent_stacked_pdf_labels_and_stays_within_the_same_pag
     assert not recover_labeled_facts([document], {UNIT_COUNT}, "multifamily")
 
 
+@pytest.mark.parametrize(("property_type", "headline", "expected"), [
+    ("multifamily", "82 Units Total", 82),
+    ("multifamily", "1,082 Units Total", 1082),
+    ("other", "84 Units, 177 Bedrooms", 84),
+    ("other", "82 Units Total", None),
+    ("industrial", "84 Units, 177 Bedrooms", None),
+    ("multifamily", "82 Units Market Rate", None),
+    ("multifamily", "82 Units Total at a different property", None),
+])
+def test_pdf_unit_headlines_distinguish_totals_from_subsets(property_type, headline, expected):
+    document = _document(1, "Offering.pdf", "--- Page 1 ---\n57 Units Market Rate\n" + headline)
+    rows = recover_labeled_facts([document], set(), property_type)
+    if expected is None:
+        assert not rows
+        return
+    [row] = rows
+    assert (row["path"], row["value"], row["source_page"], row["source_excerpt"]) == (
+        UNIT_COUNT, expected, 1, headline,
+    )
+    assert not recover_labeled_facts([document], {UNIT_COUNT}, property_type)
+
+
 @pytest.mark.asyncio
-async def test_import_recovers_source_labeled_values_and_keeps_one_approval(client):
+@pytest.mark.parametrize(("property_type", "unit_lines", "units"), [
+    ("multifamily", ("Total Units", "74"), 74),
+    ("multifamily", ("82 Units Total",), 82),
+    ("other", ("84 Units, 177 Bedrooms",), 84),
+])
+async def test_import_recovers_source_labeled_values_and_keeps_one_approval(client, property_type, unit_lines, units):
     import fitz
     from openpyxl import Workbook
 
-    created = await client.post("/api/deals", json={"project_name": "Synthetic completeness review"})
+    created = await client.post("/api/deals", json={
+        "project_name": "Synthetic completeness review", "property_type": property_type,
+    })
     deal_id = created.json()["id"]
     with fitz.open() as pdf:
         page = pdf.new_page()
-        page.insert_text((72, 72), "Total Units")
-        page.insert_text((72, 92), "74")
+        for index, line in enumerate(unit_lines):
+            page.insert_text((72, 72 + index * 20), line)
         page.insert_text((72, 125), "This one-page synthetic offering records the planned apartment unit count.")
         pdf_bytes = pdf.tobytes()
     with BytesIO() as buffer:
@@ -92,7 +121,7 @@ async def test_import_recovers_source_labeled_values_and_keeps_one_approval(clie
     assert rows[UNIT_COUNT]["evidence"]["source_pdf_status"] == "verified"
     assert rows[PROJECT_COST]["evidence"]["source_cell_status"] == "literal"
     before = (await client.get(f"/api/deals/{deal_id}")).json()
-    assert before["analysis"]["facts"][UNIT_COUNT]["state"] == "missing"
+    assert before["analysis"]["accepted_metrics"].get("project_details", {}).get("unit_count") is None
 
     approved = await client.post(base + "/approve", json={
         "draft_id": draft["id"], "expected_revision": response["revision"], "paths": [UNIT_COUNT],
@@ -101,5 +130,5 @@ async def test_import_recovers_source_labeled_values_and_keeps_one_approval(clie
     remaining = approved.json()["draft"]["rows"]
     assert [row["path"] for row in remaining if row["recovered"] and not row["issue"]] == [PROJECT_COST]
     after = (await client.get(f"/api/deals/{deal_id}")).json()
-    assert after["analysis"]["facts"][UNIT_COUNT]["value"] == 74
+    assert after["analysis"]["facts"][UNIT_COUNT]["value"] == units
     assert after["analysis"]["facts"][UNIT_COUNT]["state"] == "checked"

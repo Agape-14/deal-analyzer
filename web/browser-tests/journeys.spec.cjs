@@ -327,7 +327,7 @@ test('unsupported models show reasons and assistant works without provider credi
   await expect(page.getByText(/IRR: Unavailable in the current reviewed analysis/)).toBeVisible();
   await expect(page.getByPlaceholder('Ask about accepted returns, terms or missing evidence…')).toBeEnabled();
 });
-test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, and exports', async ({ page }) => {
+test('new deal recovers an omitted workbook value through Codex paste, Summary, Compare, and exports', async ({ page }) => {
   page.setDefaultTimeout(15_000);
   const pilotName = 'Juniper Station Apartments Synthetic Pilot';
   const { execFileSync } = require('node:child_process');
@@ -364,7 +364,7 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     'workbook = BytesIO()',
     'model = Workbook()',
     'model.active.title = "Funding and Operations"',
-    'for row in (["Metric", "Value", "Basis"], ["Apartment units", 148],',
+    'for row in (["Metric", "Value", "Basis"], ["Total Units", 148],',
     '    ["Minimum LP commitment", 125000, "USD"], ["Total project equity", 12200000, "USD"],',
     '    ["Construction loan commitment", 19800000, "USD"], ["Total project cost", 32000000, "USD"],',
     '    ["Stabilized annual NOI", 2160000, "Base case FY2030, USD"]):',
@@ -415,7 +415,9 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     const holdQuote = 'Annual net LP hold cash-on-cash target, Year 2 after stabilization: 8.9%.';
     const memoNoiQuote = 'Base case FY2030 stabilized annual NOI: $2,040,000.';
     const modelNoiQuote = 'A7=Stabilized annual NOI | B7=2160000 | C7=Base case FY2030, USD';
-    const unitQuote = 'A2=Apartment units | B2=148';
+    const unitPath = 'project_details.unit_count';
+    const unitQuote = 'A2=Total Units | B2=148';
+    const unitCostPath = 'construction_costs.total_project_cost_per_unit';
     const contextText = 'hold · lp · net · Year 2 after stabilization';
     const exportContext = 'Scenario: hold · Investor class: lp · Calculation basis: net · Period: Year 2 after stabilization';
     const returnSource = {document_name: 'pilot-offering.pdf', page: 2, excerpt: holdQuote};
@@ -429,13 +431,12 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     expect(model.text).toContain('A5=Illustrative sale after 5 years | B5=0.174 | C5=Net LP IRR');
 
     // Codex review of the synthetic packet, with only package and document IDs assigned at runtime.
+    // The result omits units so the local scan must find them in the workbook.
     // Both funding sources cover the $32m cost. The sale IRR has its own scope, and neither
     // FY2030 NOI value can be preferred because the same base case is cited in both sources.
     const facts = [
       {path: 'deal_structure.minimum_investment', value: 125000, currency: 'USD',
         source_doc_id: memo.id, source_page: 1, source_excerpt: 'Minimum LP commitment: $125,000.'},
-      {path: 'project_details.unit_count', value: 148,
-        source_doc_id: model.id, source_sheet: 'Funding and Operations', source_cell: 'B2', source_excerpt: unitQuote},
       {path: 'deal_structure.total_equity_required', value: 12200000, currency: 'USD',
         source_doc_id: memo.id, source_page: 1, source_excerpt: 'Project equity requirement: $12,200,000.'},
       {path: commitmentPath, value: commitmentAmount, ...commitmentContext,
@@ -499,7 +500,8 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     await expect(apply).toBeEnabled();
     await expect(page.getByRole('checkbox', { name: 'Stabilized NOI differs', exact: true })).toBeChecked();
     await expect(page.getByRole('checkbox', { name: 'Save cash-flow check', exact: true })).toBeChecked();
-    await expect(page.getByText('9 of 9 cited values selected', { exact: true })).toBeVisible();
+    await page.getByText('9 of 9 cited values selected', { exact: true }).click();
+    await expect(page.getByText('Found by the missing-field scan.', { exact: true })).toBeVisible();
     const exceptionList = page.getByRole('region', { name: 'Review exceptions', exact: true });
     const conflict = exceptionList.getByRole('group', { name: /stabilized noi conflicting values/i });
     const pdfValue = conflict.getByRole('radio', { name: '2,040,000 from pilot-offering.pdf' });
@@ -511,6 +513,11 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     await expect(conflict.getByRole('radio', { name: 'Leave open' })).toBeChecked();
     const { draft } = await (await page.request.get(base + '/review/draft')).json();
     expect(draft.rows.filter(row => !row.issue)).toHaveLength(9);
+    expect(draft.rows.find(row => row.path === unitPath)).toMatchObject({
+      value: 148, recovered: true, issue: '',
+      evidence: {source_doc_id: model.id, source_sheet: 'Funding and Operations', source_cell: 'B2',
+        source_excerpt: unitQuote, source_cell_status: 'literal'},
+    });
     expect(draft.rows.find(row => row.path === holdPath)).toMatchObject({
       value: 8.9, issue: '', context: holdContext,
       evidence: {source_doc_id: memo.id, source_page: 2, source_excerpt: holdQuote},
@@ -520,7 +527,7 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
       evidence: {source_doc_id: model.id, source_sheet: 'Funding and Operations', source_cell: 'B5', source_excerpt: commitmentQuote},
     });
     const before = await (await page.request.get(base)).json();
-    expect(before.analysis.facts['project_details.unit_count'].value).toBeNull();
+    expect(before.analysis.facts[unitPath].value).toBeNull();
     expect(before.analysis.returns.cash_on_cash).toBeNull();
     expect(before.analysis.financing.measures).toEqual([]);
     const previewPayload = (await previewRequest).postDataJSON();
@@ -590,8 +597,12 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     await expect(summary.getByRole('row', { name: /Year 1.*Includes refinance proceeds/ })).toBeVisible();
     await expect(summary.getByRole('row', { name: /Year 2.*Includes sale proceeds/ })).toBeVisible();
     expect(deal.analysis.facts['deal_structure.minimum_investment']).toMatchObject({value: 125000, state: 'checked'});
-    expect(deal.analysis.facts['project_details.unit_count'].evidence[0]).toMatchObject({
-      document_name: 'pilot-underwriting.xlsx', sheet: 'Funding and Operations', cell: 'B2', excerpt: unitQuote,
+    expect(deal.analysis.facts[unitPath]).toMatchObject({
+      value: 148, state: 'checked',
+      evidence: [{document_name: 'pilot-underwriting.xlsx', sheet: 'Funding and Operations', cell: 'B2', excerpt: unitQuote}],
+    });
+    expect(deal.analysis.facts[unitCostPath]).toMatchObject({
+      value: 216216.22, state: 'calculated', dependencies: ['construction_costs.total_project_cost', unitPath],
     });
     expect(deal.analysis.facts[commitmentPath]).toMatchObject({
       value: commitmentAmount, state: 'checked',
@@ -612,6 +623,7 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     const reportText = execFileSync('pdftotext', ['-', '-'], {input: await report.body(), encoding: 'utf8'});
     expect(reportText).toContain('$125,000');
     expect(reportText).toMatch(/Unit Count\s+148/);
+    expect(reportText).toMatch(/Total Project Cost per Unit\s+\$216,216/);
     expect(reportText).toContain('Cash-on-Cash');
     expect(reportText).toContain('Construction Costs');
     expect(reportText).toMatch(/Construction lender commitment\s*·\s*\$19,800,000/);
@@ -653,6 +665,12 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     await expect(pickerDeal).toContainText(contextText);
     await expect(pickerDeal).not.toContainText('Target IRR');
     await picker.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await page.getByText(/Comparison options ·/).click();
+    await page.getByRole('button', { name: 'Project & cost', exact: true }).click();
+    await expect(page).toHaveURL(/preset=project-cost/);
+    await expect(page.getByTestId('compare-row-unit_count').getByText('148', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('compare-row-total_project_cost').getByText('$32.0M', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('compare-row-total_project_cost_per_unit').getByText('$216K', { exact: true })).toBeVisible();
     const compare = await page.request.post('/api/deals/compare', {data: {deal_ids: [id, 1]}});
     expect(compare.ok()).toBeTruthy();
     const compared = (await compare.json()).deals.find(deal => deal.id === id).analysis;
@@ -660,7 +678,8 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     expect(compared.return_crosscheck).toEqual(cashFlowCheck);
     expect(compared.financing).toEqual(deal.analysis.financing);
     await expect(page.getByRole('region', {name: 'PDF cash-flow checks'})).toContainText('Annual-period IRR');
-    expect(compared.facts['project_details.unit_count'].value).toBe(148);
+    expect(compared.facts[unitPath]).toEqual(deal.analysis.facts[unitPath]);
+    expect(compared.facts[unitCostPath]).toEqual(deal.analysis.facts[unitCostPath]);
     expect(compared.facts[holdPath]).toMatchObject({value: 8.9, identity: holdContext, evidence: [returnSource]});
     expect(compared.returns.target_irr).toBeNull();
     expect(compared.facts[noiPath]?.value ?? null).toBeNull();
@@ -683,6 +702,7 @@ test('new deal reviews PDF and workbook through Codex paste, Summary, Compare, a
     expect(rows.comparison).toMatchObject({
       'Minimum Investment': 125000,
       'Unit Count': 148,
+      'Total Project Cost per Unit': 216216.22,
       'Debt Amount': null,
       'Cash-on-Cash': 8.9,
       'Cash-on-Cash Context': exportContext,
