@@ -164,7 +164,8 @@ def _verify_labels(labels, active_hashes):
     return expected
 
 
-def evaluate(deal, documents, active_hashes, labels, result, *, provider="codex", recovered_paths=None):
+def evaluate(deal, documents, active_hashes, labels, result, *, provider="codex", recovered_paths=None,
+             second_pass_ids=()):
     """Return only public field identifiers and benchmark counts."""
     expected = _verify_labels(labels, active_hashes)
     if result.package_id != package_identity(deal, documents):
@@ -173,7 +174,8 @@ def evaluate(deal, documents, active_hashes, labels, result, *, provider="codex"
         draft = review_draft_record(deal, documents, result, provider)
         result = ReviewResult.model_validate(draft["result"])
         recovered_paths = draft.get("recovered_paths", ())
-    rows = validate_rows(deal, documents, result, recovered_paths=recovered_paths)
+        second_pass_ids = draft.get("second_pass_ids", ())
+    rows = validate_rows(deal, documents, result, recovered_paths=recovered_paths, second_pass_ids=second_pass_ids)
     by_path = defaultdict(list)
     for row in rows:
         by_path[row["path"]].append(row)
@@ -246,7 +248,8 @@ def main():
             if provider not in {"codex", "openai"} or (args.provider and args.provider != provider):
                 raise EvaluationInputError("The private copy has no saved draft for the requested provider.")
             result = ReviewResult.model_validate(draft.get("result"))
-            report = evaluate(*case, labels, result, provider=provider, recovered_paths=draft.get("recovered_paths", ()))
+            report = evaluate(*case, labels, result, provider=provider, recovered_paths=draft.get("recovered_paths", ()),
+                              second_pass_ids=draft.get("second_pass_ids", ()))
     except EvaluationInputError as error:
         parser.exit(2, f"{error}\n")
     except (ValidationError, ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError, sqlite3.Error):

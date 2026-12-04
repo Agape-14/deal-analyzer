@@ -3,6 +3,7 @@
 import importlib
 import io
 import sys
+from types import SimpleNamespace
 
 import pytest
 from reportlab.pdfgen.canvas import Canvas
@@ -12,8 +13,10 @@ from reportlab.pdfgen.canvas import Canvas
 async def test_repair_saved_candidate_checks_exact_source_and_preserves_alias_history(client):
     from app.database import async_session
     from app.models import Deal
-    from app.services.analysis import flatten
-    from app.services.review_drafts import DRAFT_KEY, ReviewResult, draft_record, load_documents, package_identity
+    from app.services.analysis import digest, flatten
+    from app.services.review_drafts import (
+        DRAFT_KEY, ReviewFact, ReviewResult, draft_record, draft_view, load_documents, package_identity,
+    )
 
     sys.modules.pop("scripts.review_repair", None)
     repair = importlib.import_module("scripts.review_repair")
@@ -24,6 +27,8 @@ async def test_repair_saved_candidate_checks_exact_source_and_preserves_alias_hi
     canvas = Canvas(pdf)
     canvas.drawString(60, 700, "Optional investor sale projection: 17% IRR.")
     canvas.drawString(60, 675, "Permanent loan-to-value at stabilization: 65.8%.")
+    canvas.drawString(60, 650, "Total Units: 74")
+    canvas.drawString(60, 625, "Total project cost (USD): 15000000")
     canvas.save()
     uploaded = await client.post(f"/api/deals/{deal_id}/documents/upload", files={
         "file": ("memo.pdf", pdf.getvalue(), "application/pdf"),
@@ -76,3 +81,27 @@ async def test_repair_saved_candidate_checks_exact_source_and_preserves_alias_hi
         assert metrics["_provenance"][sale_path]["last_source_check"]["status"] == "confirmed"
         assert metrics["_field_history"][0]["old_value"] == [14, 11]
         assert DRAFT_KEY not in metrics
+
+        unit = ReviewFact(path="project_details.unit_count", value=74, source_doc_id=source_id,
+                          source_page=1, source_excerpt="Total Units: 74")
+        cost = ReviewFact(path="construction_costs.total_project_cost", value=15000000,
+                          source_doc_id=source_id, source_page=1,
+                          source_excerpt="Total project cost (USD): 15000000", currency="USD")
+        invalid_unit = unit.model_copy(update={"value": 99, "source_excerpt": "Total Units: 99"})
+        pending = result.model_copy(update={"facts": [*result.facts, invalid_unit, unit, cost]})
+        unit_id = digest(unit.model_dump())
+        deal.metrics = {**deal.metrics, DRAFT_KEY: draft_record(
+            pending, "codex", recovered_paths=[cost.path], second_pass_ids=[unit_id],
+        )}
+        repaired_metrics = repair._repair_review_rows(deal, docs, item)
+        remaining = repaired_metrics[DRAFT_KEY]
+        assert remaining["result"]["package_id"] != package
+        assert remaining["recovered_paths"] == [cost.path]
+        assert remaining["second_pass_ids"] == [unit_id]
+        revised = SimpleNamespace(id=deal.id, property_type=deal.property_type,
+                                  revision=deal.revision, metrics=repaired_metrics)
+        view = draft_view(revised, docs)["draft"]
+        assert not view["stale"]
+        invalid, checked = [row for row in view["rows"] if row["path"] == unit.path]
+        assert invalid["candidate_issue"]
+        assert checked["recovered"] and not checked["candidate_issue"]

@@ -87,10 +87,13 @@ function display(value: unknown, unit: string) {
   return unit === "percent" ? number + "%" : unit === "multiple" ? number + "×" : number;
 }
 
+function needsSourceCheck(row: Row) {
+  return Boolean(row.issue || row.missing_context?.length || row.evidence.source_pdf_status === "unavailable"
+    || row.evidence.source_cell_status === "extracted_cell");
+}
+
 function needsAttention(row: Row) {
-  return Boolean(row.candidate_id || row.issue || row.context_changed || row.missing_context?.length
-    || row.evidence.source_pdf_status === "unavailable" || row.evidence.source_cell_status === "extracted_cell"
-    || (row.current != null && row.current !== row.value));
+  return Boolean(row.candidate_id || needsSourceCheck(row) || row.context_changed || (row.current != null && row.current !== row.value));
 }
 
 function rowLabel(row: Row) {
@@ -108,7 +111,8 @@ export function RowSourceDetails({ row, issue }: { row: Row; issue: string }) {
     { kind: "Workbook cell", status: row.evidence.source_cell_status, note: row.evidence.source_cell_note },
   ].filter(check => check.status || check.note);
   const statusLabels: Record<string, string> = {
-    verified: "number verified", checked: "number checked", needs_review: "needs review", unavailable: "unavailable",
+    verified: row.unit === "text" ? "layout verified" : "number verified",
+    checked: "number checked", needs_review: "needs review", unavailable: "unavailable",
     literal: "stored value checked", cached_formula: "saved formula result checked", extracted_cell: "extracted text only",
     unsupported_formula: "formula needs review",
   };
@@ -194,15 +198,28 @@ export function ReviewDraftPanel({ dealId, revision, refreshKey, source }: {
   const [error, setError] = React.useState("");
   const fileInput = React.useRef<HTMLInputElement>(null);
   const draft = state?.draft;
-  const routineRows = draft?.rows.filter(row => !needsAttention(row)) ?? [];
-  const exceptionRows = draft?.rows.filter(row => !row.candidate_id && needsAttention(row)) ?? [];
+  const routineRows: Row[] = [];
+  const decisionRows: Row[] = [];
+  const sourceCheckRows: Row[] = [];
   const conflicts = new Map<string, Row[]>();
   for (const row of draft?.rows ?? []) {
-    if (!row.candidate_id) continue;
-    const group = conflicts.get(row.path);
-    if (group) group.push(row);
-    else conflicts.set(row.path, [row]);
+    if (row.candidate_id) {
+      const group = conflicts.get(row.path);
+      if (group) group.push(row);
+      else conflicts.set(row.path, [row]);
+    } else if (needsSourceCheck(row)) {
+      sourceCheckRows.push(row);
+    } else if (needsAttention(row)) {
+      decisionRows.push(row);
+    } else {
+      routineRows.push(row);
+    }
   }
+  const conflictGroups = [...conflicts].map(([path, rows]) => ({
+    path, rows, actionable: rows.some(row => row.candidate_issue === ""),
+  }));
+  const decisionConflicts = conflictGroups.filter(group => group.actionable);
+  const blockedConflicts = conflictGroups.filter(group => !group.actionable);
   const selectedCandidateIds = [...conflicts].flatMap(([path, rows]) => {
     const choice = candidateChoices.get(path);
     return choice && rows.some(row => row.candidate_id === choice && row.candidate_issue === "") ? [choice] : [];
@@ -356,6 +373,48 @@ export function ReviewDraftPanel({ dealId, revision, refreshKey, source }: {
     });
   }
 
+  function renderConflict({ path, rows, actionable }: (typeof conflictGroups)[number]) {
+    const first = rows[0];
+    const options = rows.filter(row => row.candidate_issue === "");
+    const evidence = options[0]?.evidence;
+    let groupLabel = "source options";
+    if (options.length > 1) groupLabel = "conflicting values";
+    else if (options.length === 1 && rows.some(row => row.candidate_issue) && (
+      evidence?.source_pdf_status === "verified"
+      || evidence?.source_cell_status === "literal"
+      || evidence?.source_cell_status === "cached_formula"
+    )) groupLabel = "verified replacement";
+    const selectedCandidate = candidateChoices.get(path);
+    const choice = options.find(row => row.candidate_id === selectedCandidate)?.candidate_id;
+    const name = `${pasteId}-candidate-${path}`;
+    const sharedIssue = first.candidate_issue && rows.every(row => row.candidate_issue === first.candidate_issue)
+      ? first.candidate_issue : "";
+    return <fieldset key={path} className="space-y-2 rounded-lg border border-border/70 p-3 text-xs" disabled={working}>
+      <legend className="px-1 text-sm font-medium">{rowLabel(first)} {groupLabel}</legend>
+      {first.current != null && <p className="text-muted-foreground">Saved value {display(first.current, first.unit)}.</p>}
+      {sharedIssue && <p className="text-warning">{sharedIssue}</p>}
+      <div className="grid gap-2 sm:grid-cols-2">
+        {rows.map(row => {
+          const value = `${display(row.value, row.unit)}${row.evidence.source_doc_name ? ` from ${row.evidence.source_doc_name}` : ""}`;
+          return <div key={row.candidate_id} className="min-w-0 space-y-1 rounded-md border border-border/70 p-2">
+            {actionable ? <label className="flex items-start gap-2 font-medium">
+              <input className="mt-0.5 accent-primary" type="radio" name={name}
+                disabled={row.candidate_issue !== ""} checked={choice === row.candidate_id}
+                onChange={() => chooseCandidate(path, row.candidate_id)} />
+              <span className="break-words">{value}</span>
+            </label> : <p className="break-words font-medium">{value}</p>}
+            <RowSourceDetails row={row} issue={sharedIssue ? "" : row.candidate_issue ?? row.issue} />
+          </div>;
+        })}
+      </div>
+      {actionable && <label className="flex items-center gap-2 py-1 font-medium">
+        <input className="accent-primary" type="radio" name={name}
+          checked={!choice} onChange={() => chooseCandidate(path)} />
+        Leave open
+      </label>}
+    </fieldset>;
+  }
+
   return (
     <section className="mb-5 scroll-mt-20 space-y-3 rounded-xl border border-border/70 bg-muted/20 p-4" id="codex-review" aria-label="Review with Codex and review drafts">
       <div>
@@ -370,7 +429,7 @@ export function ReviewDraftPanel({ dealId, revision, refreshKey, source }: {
         ) : step === "result" ? (
           <p className="mt-1 text-xs text-muted-foreground">Paste the JSON Codex produced or import its saved JSON file.</p>
         ) : step === "approve" ? (
-          <p className="mt-1 text-xs text-muted-foreground">Your draft is still here. Check the exceptions and apply the supported selections below.</p>
+          <p className="mt-1 text-xs text-muted-foreground">Your draft is ready. Make any decisions you want to save and apply the selected values below.</p>
         ) : null}
       </div>
       <div className="flex flex-wrap gap-2">
@@ -463,56 +522,36 @@ export function ReviewDraftPanel({ dealId, revision, refreshKey, source }: {
           </p> :
             draft.rows.length === 0 && !draft.coverage?.length && !draft.findings?.length && !draft.return_crosscheck ? <p className="text-xs text-muted-foreground">This review found no supported values in the source package.</p> : (
               <>
-                {(exceptionRows.length > 0 || conflicts.size > 0 || !!draft.reconciliation_warnings?.length) && <section aria-label="Review exceptions" className="space-y-2">
-                  <h6 className="text-sm font-medium">Review exceptions</h6>
+                {(decisionConflicts.length > 0 || decisionRows.length > 0) && <section aria-label="Needs a decision" className="space-y-2">
+                  <h6 className="text-sm font-medium">Needs a decision</h6>
+                  <p className="text-xs text-muted-foreground">Choose which changes to apply. You can leave a decision open and save the other values.</p>
+                  {decisionConflicts.map(renderConflict)}
+                  {decisionRows.length > 0 && <ul className="max-h-72 divide-y divide-border/70 overflow-auto rounded-lg border border-border/70">
+                    {decisionRows.map(renderRow)}
+                  </ul>}
+                </section>}
+                {routineRows.length > 0 && <section aria-label="Ready to apply">
+                  <details open={routineRows.length <= 5} className="rounded-lg border border-border/70">
+                    <summary className="cursor-pointer px-3 py-2.5 text-sm font-medium">
+                      Ready to apply <span className="ml-1 text-xs text-muted-foreground">{routineRows.filter(row => selected.has(row.path)).length} of {routineRows.length} selected</span>
+                    </summary>
+                    <ul className="max-h-80 divide-y divide-border/70 overflow-auto border-t border-border/70">
+                      {routineRows.map(renderRow)}
+                    </ul>
+                  </details>
+                </section>}
+                {(sourceCheckRows.length > 0 || blockedConflicts.length > 0 || !!draft.reconciliation_warnings?.length) && <section aria-label="Source checks" className="space-y-2">
+                  <h6 className="text-sm font-medium">Source checks</h6>
                   {draft.reconciliation_warnings?.map(check => (
                     <p key={check.key} className="rounded-lg border border-border/70 p-3 text-xs text-warning">
                       <strong>{check.label}</strong> · {check.detail}
                     </p>
                   ))}
-                  {exceptionRows.length > 0 && <ul className="max-h-72 divide-y divide-border/70 overflow-auto rounded-lg border border-border/70">
-                    {exceptionRows.map(renderRow)}
+                  {blockedConflicts.map(renderConflict)}
+                  {sourceCheckRows.length > 0 && <ul className="max-h-72 divide-y divide-border/70 overflow-auto rounded-lg border border-border/70">
+                    {sourceCheckRows.map(renderRow)}
                   </ul>}
-                  {[...conflicts].map(([path, rows]) => {
-                    const first = rows[0];
-                    const selectedCandidate = candidateChoices.get(path);
-                    const choice = rows.some(row => row.candidate_id === selectedCandidate && row.candidate_issue === "") ? selectedCandidate : undefined;
-                    const name = `${pasteId}-candidate-${path}`;
-                    return <fieldset key={path} className="space-y-2 rounded-lg border border-border/70 p-3 text-xs" disabled={working}>
-                      <legend className="px-1 text-sm font-medium">{rowLabel(first)} conflicting values</legend>
-                      <p className="text-muted-foreground">
-                        Choose a supported value to apply, or leave this conflict open while applying other selections.
-                        {first.current != null && <> Saved value {display(first.current, first.unit)}.</>}
-                      </p>
-                      {rows.map(row => (
-                        <div key={row.candidate_id} className="space-y-1 rounded-md border border-border/70 p-2">
-                          <label className="flex items-start gap-2 font-medium">
-                            <input className="mt-0.5 accent-primary" type="radio" name={name}
-                              disabled={row.candidate_issue !== ""} checked={choice === row.candidate_id}
-                              onChange={() => chooseCandidate(path, row.candidate_id)} />
-                            <span className="min-w-0 break-words">
-                              {display(row.value, row.unit)}{row.evidence.source_doc_name && ` from ${row.evidence.source_doc_name}`}
-                            </span>
-                          </label>
-                          <RowSourceDetails row={row} issue={row.candidate_issue ?? row.issue} />
-                        </div>
-                      ))}
-                      <label className="flex items-center gap-2 py-1 font-medium">
-                        <input className="accent-primary" type="radio" name={name}
-                          checked={!choice} onChange={() => chooseCandidate(path)} />
-                        Leave open
-                      </label>
-                    </fieldset>;
-                  })}
                 </section>}
-                {routineRows.length > 0 && <details open={routineRows.length <= 5} className="rounded-lg border border-border/70">
-                  <summary className="cursor-pointer px-3 py-2.5 text-sm font-medium">
-                    {routineRows.filter(row => selected.has(row.path)).length} of {routineRows.length} cited values selected
-                  </summary>
-                  <ul className="max-h-80 divide-y divide-border/70 overflow-auto border-t border-border/70">
-                    {routineRows.map(renderRow)}
-                  </ul>
-                </details>}
                 {!!draft.coverage?.length && (
                   <fieldset className="space-y-2 rounded-lg border border-border/70 p-3 text-xs" disabled={working}>
                     <legend className="px-1 font-medium">Coverage findings</legend>

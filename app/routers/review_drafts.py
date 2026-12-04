@@ -220,6 +220,7 @@ def _stage_draft_approval(deal, docs, draft, approval, actor, *, finding_decisio
         metrics[DRAFT_KEY] = draft_record(
             updated, record["provider"], record.get("usage"),
             recovered_paths=set(record.get("recovered_paths", ())) - paths,
+            second_pass_ids=record.get("second_pass_ids", ()),
         )
     attempt = metrics.get(ATTEMPT_KEY) or {}
     if attempt.get("completed") and attempt.get("package_id") == result.package_id:
@@ -319,6 +320,7 @@ async def resolve_finding(deal_id: int, finding_id: str, data: FindingDecision, 
         updated = ReviewResult.model_validate({**pending, "package_id": new_package})
         metrics[DRAFT_KEY] = draft_record(
             updated, draft["provider"], draft.get("usage"), recovered_paths=draft.get("recovered_paths", ()),
+            second_pass_ids=draft.get("second_pass_ids", ()),
         )
     attempt = metrics.get(ATTEMPT_KEY) or {}
     if attempt.get("completed") and attempt.get("package_id") == previous_package:

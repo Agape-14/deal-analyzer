@@ -116,7 +116,11 @@ def _repair_review_rows(deal, docs, item):
             "facts": remaining, "package_id": package_identity(SimpleNamespace(
                 id=deal.id, property_type=deal.property_type, metrics=metrics), docs),
         })
-        metrics[DRAFT_KEY] = draft_record(updated, record["provider"], record.get("usage"))
+        metrics[DRAFT_KEY] = draft_record(
+            updated, record["provider"], record.get("usage"),
+            recovered_paths=set(record.get("recovered_paths", ())) - selected.keys(),
+            second_pass_ids=record.get("second_pass_ids", ()),
+        )
     return metrics
 
 
