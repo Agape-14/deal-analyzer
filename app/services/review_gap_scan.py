@@ -84,16 +84,24 @@ def _pdf_candidates(document, missing):
     for page, body in split_text_pages(document.extracted_text or ""):
         if page is None:
             continue
-        for raw_line in body.splitlines():
-            line = " ".join(raw_line.split())
+        lines = [" ".join(raw_line.split()) for raw_line in body.splitlines() if raw_line.strip()]
+        for index, line in enumerate(lines):
+            quote = line
             match = _LABEL.fullmatch(line)
-            if not match or not 8 <= len(line) <= 1500:
+            if not match and index + 1 < len(lines):
+                next_line = lines[index + 1]
+                # A stacked label and value still need to pass the original
+                # page's geometry and visibility checks.
+                match = _LABEL.fullmatch(f"{line} {next_line}")
+                if match:
+                    quote = f"{line}\n{next_line}"
+            if not match or not 8 <= len(quote) <= 1500:
                 continue
             path = _LABEL_PATHS[match["label"].lower()]
             if path in missing and (result := _number(path, match["value"], explicit_currency=bool(match["currency"]))):
                 value, currency = result
                 yield {"path": path, "value": value, "currency": currency, "source_doc_id": document.id,
-                       "source_page": page, "source_excerpt": line}
+                       "source_page": page, "source_excerpt": quote}
 
 
 def _workbook_candidates(document, missing):

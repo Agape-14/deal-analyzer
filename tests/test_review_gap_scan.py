@@ -43,6 +43,18 @@ def test_recovery_keeps_exact_workbook_cell_and_declines_ambiguous_rows():
     assert not recover_labeled_facts([model], {"deal_structure.total_project_cost"}, "multifamily")
 
 
+def test_recovery_uses_adjacent_stacked_pdf_labels_and_stays_within_the_same_page():
+    document = _document(1, "Offering.pdf", "\n".join((
+        "--- Page 1 ---", "Total Units", "74",
+        "--- Page 2 ---", "Total Units", "Available next quarter", "87",
+        "--- Page 3 ---", "Number of units", "--- Page 4 ---", "90",
+    )))
+    [row] = recover_labeled_facts([document], set(), "multifamily")
+    assert row["value"] == 74 and row["source_page"] == 1
+    assert row["source_excerpt"] == "Total Units\n74"
+    assert not recover_labeled_facts([document], {UNIT_COUNT}, "multifamily")
+
+
 @pytest.mark.asyncio
 async def test_import_recovers_source_labeled_values_and_keeps_one_approval(client):
     import fitz
@@ -52,8 +64,9 @@ async def test_import_recovers_source_labeled_values_and_keeps_one_approval(clie
     deal_id = created.json()["id"]
     with fitz.open() as pdf:
         page = pdf.new_page()
-        page.insert_text((72, 72), "Total Units: 74")
-        page.insert_text((72, 108), "This one-page synthetic offering records the planned apartment unit count.")
+        page.insert_text((72, 72), "Total Units")
+        page.insert_text((72, 92), "74")
+        page.insert_text((72, 125), "This one-page synthetic offering records the planned apartment unit count.")
         pdf_bytes = pdf.tobytes()
     with BytesIO() as buffer:
         workbook = Workbook()
