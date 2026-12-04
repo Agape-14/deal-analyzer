@@ -66,6 +66,8 @@ def test_fresh_review_evaluation_binds_sources_and_checks_labels_without_writes(
     assert [check["actual"] for check in report["checks"]] == ["approved", "blocked", "missing"]
     assert sha256(database) == original_db_hash
     assert "source_excerpt" not in str(report)
+    saved = evaluate(deal, documents, hashes, labels, result, provider="openai", recovered_paths=(MINIMUM,))
+    assert saved["provider"] == "openai" and saved["checks"][0]["recovered_locally"]
 
     minimum = labels["expected_facts"][MINIMUM]
     minimum.update(value=6000, identity={"unit": "currency", "currency": "EUR"},

@@ -208,7 +208,7 @@ async def test_pdf_ocr_cost_grouping_requires_current_ocr_page_and_exact_integer
     async with async_session() as db:
         doc = DealDocument(
             deal_id=deal_id, filename="budget.pdf", file_path="synthetic-budget.pdf",
-            file_sha256="c" * 64, page_count=2, extracted_text="--- Page 1 ---\n" + quote,
+            page_count=2, extracted_text="--- Page 1 ---\n" + quote,
             extraction_quality={"status": "extracted", "ocr_pages": 1, "page_diagnostics": [{
                 "page": 2 if page_source == "other_page" else 1,
                 "source": "ocr_image" if page_source == "other_page" else page_source,
@@ -232,6 +232,8 @@ async def test_pdf_ocr_cost_grouping_requires_current_ocr_page_and_exact_integer
     saved = await client.post(base + "/approve", json={**approval(view), "paths": [path]})
     assert saved.status_code == (200 if valid else 422), saved.text
     if valid:
+        # This fixture exercises legacy extracted OCR text without a byte-pinned original.
+        assert row["evidence"]["source_pdf_status"] == "unavailable"
         async with async_session() as db:
             evidence = (await db.get(Deal, deal_id)).metrics["_provenance"][path]
             assert evidence["source_excerpt"] == quote
@@ -254,7 +256,7 @@ async def test_pdf_equity_multiple_suffix_keeps_exact_quote_and_rejects_wrong_mu
     async with async_session() as db:
         doc = DealDocument(
             deal_id=deal_id, filename="returns.pdf", file_path="synthetic-returns.pdf",
-            file_sha256="d" * 64, page_count=1, extracted_text="--- Page 1 ---\n" + quote,
+            page_count=1, extracted_text="--- Page 1 ---\n" + quote,
         )
         db.add(doc)
         await db.commit()
@@ -646,7 +648,7 @@ async def test_pdf_table_citation_checks_the_selected_cell_and_only_flags_affect
     from app.services.review_drafts import ReviewResult, validate_rows
 
     row_quote = "Table 1 row 2 | Item=Construction loan | Commitment=$160,000 | Peak balance=$180,000"
-    doc = SimpleNamespace(id=1, filename="synthetic-table.pdf", page_count=1, file_sha256="a" * 64,
+    doc = SimpleNamespace(id=1, filename="synthetic-table.pdf", page_count=1, file_sha256="",
                           extracted_text=f"--- Page 1 ---\n{row_quote}", extraction_quality={
         "pdf_tables": [{
             "page": 1, "table_index": 1, "column_labels": ["Item", "Commitment", "Peak balance"],

@@ -249,7 +249,7 @@ def _pdf_ocr_cost_page(fact, unit, documents):
     )
 
 
-def _original_source_check(fact, unit, source, citation, cell_text, workbook):
+def _original_source_check(fact, unit, source, citation, cell_text, workbook, pdf_budget):
     if source is None:
         return ""
     if fact.source_sheet and fact.source_cell:
@@ -264,7 +264,7 @@ def _original_source_check(fact, unit, source, citation, cell_text, workbook):
     grouped_cost = citation.get("source_value_note") == OCR_GROUPED_COST_NOTE
     original = verify_pdf_number(
         source, {**citation, "source_cell_text": cell_text}, fact.value, field_path=fact.path, unit=unit,
-        allow_grouped_cost=grouped_cost, allow_cost_magnitude=grouped_cost,
+        allow_grouped_cost=grouped_cost, allow_cost_magnitude=grouped_cost, budget=pdf_budget,
     )
     status, detail = original["status"], original["detail"]
     if status == "not_applicable":
@@ -287,6 +287,7 @@ def validate_rows(deal, docs, result, *, recovered_paths=()):
     current_contexts = metrics.get("_fact_context") or {}
     rows = []
     workbook = WorkbookCellEvidence()
+    pdf_budget = {"max_ocr_pages": 4}
     for fact in result.facts:
         path = fact.path
         unit, label = FIELDS.get(path, ("", path))
@@ -304,7 +305,7 @@ def validate_rows(deal, docs, result, *, recovered_paths=()):
                            ocr_cost_page=_pdf_ocr_cost_page(fact, unit, sources), cited_cell=cell_text)
         issue = issue or table_number_warning(fact, source_doc)
         if not issue:
-            issue = _original_source_check(fact, unit, source_doc, citation, cell_text, workbook)
+            issue = _original_source_check(fact, unit, source_doc, citation, cell_text, workbook, pdf_budget)
         saved = next(iter(current.get(path, [])), None)
         saved_context = current_contexts.get(path) or {}
         context_changed = any(saved_context.get(key) != context.get(key) for key in DIMENSIONS)

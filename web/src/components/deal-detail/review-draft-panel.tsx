@@ -88,7 +88,9 @@ function display(value: unknown, unit: string) {
 }
 
 function needsAttention(row: Row) {
-  return Boolean(row.candidate_id || row.issue || row.context_changed || row.missing_context?.length || (row.current != null && row.current !== row.value));
+  return Boolean(row.candidate_id || row.issue || row.context_changed || row.missing_context?.length
+    || row.evidence.source_pdf_status === "unavailable" || row.evidence.source_cell_status === "extracted_cell"
+    || (row.current != null && row.current !== row.value));
 }
 
 function rowLabel(row: Row) {

@@ -31,25 +31,26 @@ _NUMBER = re.compile(
 )
 _LABELS = {
     "unit_count": ("total units", "total apts", "units", "apartments"),
-    "total_project_cost": ("total project cost", "cumulative project cost", "total development cost", "total cost"),
+    "total_project_cost": ("total project cost", "cumulative project cost", "total development cost", "total cost",
+                           "total sources of capital", "total uses of capital", "total land construction financing and soft costs"),
     "development_cost_before_financing": ("total development costs", "total development cost"),
     "land_cost_total": ("total land", "land acquisition", "land cost", "land costs"),
     "hard_costs_total": ("total hardcost", "hard costs", "hard cost", "total construction costs"),
     "soft_costs_total": ("total softcost", "soft costs", "soft cost"),
-    "financing_costs": ("construction interest and loan costs", "financing costs", "loan costs"),
+    "financing_costs": ("construction interest and loan costs", "financing costs", "financing expenses", "loan costs"),
     "interim_noi_adjustment": ("interim net operating income", "interim noi"),
     "land_and_design_carry_costs": ("land design carry cost", "land and design carry cost"),
     "preferred_return": ("preferred return", "preferred rate", "pref return"),
-    "minimum_investment": ("minimum investment", "minimum commitment", "minimum subscription", "one share"),
+    "minimum_investment": ("minimum investment", "minimum commitment", "minimum lp commitment", "minimum subscription", "one share"),
     "debt_amount": ("construction loan", "loan balance", "loan amount", "debt amount", "permanent loan proceeds", "lender commitment"),
     "construction_loan_amount": ("construction loan", "construction lender", "loan amount"),
     "permanent_loan_amount": ("permanent loan proceeds", "permanent loan", "loan amount"),
     "interest_rate": ("interest rate", "rate assumption", "interest"),
     "permanent_interest_rate": ("interest rate", "rate assumption", "interest"),
     "construction_interest_rate": ("construction interest rate", "interest rate", "interest"),
-    "annual_debt_service": ("annual debt service", "debt service"),
-    "interest_only_debt_service": ("annual debt service", "debt service", "io for"),
-    "amortizing_debt_service": ("annual debt service", "debt service", "amortizing"),
+    "annual_debt_service": ("annual debt service", "debt service", "payment amm", "payment i o"),
+    "interest_only_debt_service": ("annual debt service", "debt service", "io for", "payment i o"),
+    "amortizing_debt_service": ("annual debt service", "debt service", "amortizing", "payment amm"),
     "dscr": ("debt service coverage ratio", "dscr"),
     "stabilized_noi": ("stabilized noi", "net operating income", "noi"),
     "untrended_noi": ("net operating income", "untrended noi", "noi"),
@@ -130,6 +131,12 @@ def _matches(value, token, unit, grouped, magnitude):
     return abs(Decimal(str(value)) - printed) <= tolerance
 
 
+def _numeric_word(token):
+    # Sentence punctuation is not a decimal digit. Preserve internal decimal
+    # points and grouping punctuation, signs, percent/multiple suffixes.
+    return token.strip().rstrip(".;:!?")
+
+
 def _number_words(words, value, unit, grouped, magnitude):
     candidates = []
     for index, word in enumerate(words):
@@ -138,7 +145,7 @@ def _number_words(words, value, unit, grouped, magnitude):
         if index and re.fullmatch(r"[-−($€£]+", words[index - 1][4]) and _same_line(word, words[index - 1]):
             if word[0] - words[index - 1][2] < max(5, word[3] - word[1]):
                 chosen.insert(0, words[index - 1])
-        token = "".join(item[4] for item in chosen)
+        token = _numeric_word("".join(item[4] for item in chosen))
         if _NUMBER.fullmatch(token.strip()) and _matches(value, token, unit, grouped, magnitude):
             box = fitz.Rect(chosen[0][:4])
             for item in chosen[1:]:
@@ -156,6 +163,10 @@ def _clusters(words):
     groups = []
     for word in sorted(words, key=lambda w: w[0]):
         if not re.search(r"[a-z]", _text(word[4])):
+            if (groups and groups[-1] and _lexical(groups[-1][-1][4]) in {"year", "yr", "month", "fy"}
+                    and re.fullmatch(r"\d{1,4}", word[4])):
+                groups[-1].append(word)
+                continue
             if groups:
                 groups.append([])
             continue
@@ -207,13 +218,41 @@ def _label_group(candidate, words, aliases, quote):
         if supported(group):
             return group
     # Ordinary statements may print the value directly below the label.
-    above = [word for word in words if 0 <= candidate[1] - word[3] <= max(18, (candidate[3] - candidate[1]) * 1.6)
-             and (abs(word[0] - candidate[0]) <= 12 or min(word[2], candidate[2]) > max(word[0], candidate[0]))]
-    if above:
-        baseline = max(word[3] for word in above)
-        group = sorted([word for word in above if baseline - word[3] < 3], key=lambda w: w[0])
-        if supported(group):
-            return group
+    above = [word for word in words if 0 <= candidate[1] - word[3] <= max(18, (candidate[3] - candidate[1]) * 1.6)]
+    aligned = [word for word in above if abs(word[0] - candidate[0]) <= 12
+               or min(word[2], candidate[2]) > max(word[0], candidate[0])]
+    if aligned:
+        anchor = max(aligned, key=lambda word: word[3])
+        for group in _clusters([word for word in above if _same_line(word, anchor)]):
+            if anchor in group and supported(group):
+                return group
+    return None
+
+
+def _column_visible(candidate, words, column_label, *, max_distance=120):
+    """A free-text multi-value row needs an explicit, aligned visible header."""
+    expected = _lexical(column_label)
+    if not expected:
+        return None
+    above = sorted([word for word in words if 0 <= candidate[1] - word[3] <= max_distance], key=lambda word: (word[1], word[0]))
+    lines = []
+    for word in above:
+        line = next((line for line in reversed(lines[-3:]) if _same_line(line[0], word)), None)
+        if line is None:
+            lines.append([word])
+        else:
+            line.append(word)
+    for line in lines:
+        line = sorted(line, key=lambda word: word[0])
+        for start in range(len(line)):
+            for length in range(1, min(6, len(line) - start) + 1):
+                group = line[start:start + length]
+                if _lexical(" ".join(word[4] for word in group)) != expected:
+                    continue
+                left, right = group[0][0], group[-1][2]
+                center = (candidate[0] + candidate[2]) * .5
+                if left - 18 <= center <= right + 18:
+                    return group
     return None
 
 
@@ -330,12 +369,15 @@ def _table_cells(filename, stamp, page_number):
 
 
 def clear_pdf_verification_cache():
-    for cached in (_original_hash, _page_snapshot, _rendered_words, _table_cells):
+    for cached in _VERIFICATION_CACHES:
         cached.cache_clear()
 
 
+_VERIFICATION_CACHES = (_original_hash, _page_snapshot, _rendered_words, _table_cells)
+
+
 def verify_pdf_number(document, citation, value, *, field_path="", unit=None,
-                      allow_grouped_cost=False, allow_cost_magnitude=False):
+                      allow_grouped_cost=False, allow_cost_magnitude=False, budget=None):
     """Return verified only for an original, visible, locally applicable value.
 
     The caller still checks current source set, cited quote and metric scope.
@@ -392,7 +434,16 @@ def verify_pdf_number(document, citation, value, *, field_path="", unit=None,
                 continue
             group = _label_group(word, source_words, aliases, quote)
             if group:
-                yield word, box, group
+                label_end = max(item[2] for item in group)
+                intervening_numbers = [item for item in source_words
+                    if label_end <= item[0] and item[2] <= word[0] and _same_line(item, word)
+                    and _NUMBER.fullmatch(_numeric_word(item[4]))]
+                column = _column_visible(word, source_words, citation.get("source_column_label")) if area is None and intervening_numbers else None
+                if area is None and intervening_numbers and not column:
+                    # A leftmost metric label cannot substantiate every later
+                    # year/scenario column merely because its number is quoted.
+                    continue
+                yield word, box, [*group, *(column or [])]
 
     native_candidates = list(applicable(words)) if not rotation else []
     try:
@@ -412,7 +463,16 @@ def verify_pdf_number(document, citation, value, *, field_path="", unit=None,
                     pass
             # OCR confirms actual pixels when native painting/geometry cannot
             # establish visibility, and supports image-only originals.
-            rendered, error = _rendered_words(filename, stamp, page_number)
+            key = (filename, stamp, page_number)
+            if budget is not None:
+                pages = budget.setdefault("rendered_pages", {})
+                if key not in pages:
+                    if len(pages) >= min(4, max(0, budget.get("max_ocr_pages", 2))):
+                        return _result("needs_review", "ocr_budget", "This review reached its rendered-page verification budget. Check the remaining cited page.", page_number)
+                    pages[key] = _rendered_words(filename, stamp, page_number)
+                rendered, error = pages[key]
+            else:
+                rendered, error = _rendered_words(filename, stamp, page_number)
             if _stamp(path) != stamp:
                 return _result("needs_review", "original_changed", "The original changed during verification. Recheck the current saved source.", page_number)
             if not error:

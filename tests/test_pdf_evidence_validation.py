@@ -46,6 +46,33 @@ def test_ordinary_visible_label_and_number_are_verified_without_ocr(tmp_path, mo
     assert result["page"] == 1 and len(result["bbox"]) == 4
 
 
+@pytest.mark.parametrize("path,unit,value,quote", [
+    ("deal_structure.minimum_investment", "currency", 125_000, "Minimum LP commitment: $125,000."),
+    ("deal_structure.total_equity_required", "currency", 12_200_000, "Project equity requirement: $12,200,000."),
+    ("deal_structure.total_project_cost", "currency", 32_000_000, "Total project cost: $32,000,000."),
+    ("construction_costs.total_project_cost", "currency", 32_000_000, "Total project cost: $32,000,000."),
+    ("target_returns.hold_scenario.target_cash_on_cash", "percent", 8.9,
+     "Annual net LP hold cash-on-cash target, Year 2 after stabilization: 8.9%."),
+    ("target_returns.sale_scenario.net_irr", "percent", 17.4,
+     "Illustrative sale after 5 years: 17.4% projected net LP IRR."),
+    ("financial_projections.stabilized_noi", "currency", 2_040_000, "Base case FY2030 stabilized annual NOI: $2,040,000."),
+    ("deal_structure.ltv", "percent", 65.8, "Permanent loan-to-value at stabilization: 65.8%."),
+    ("deal_structure.construction_loan_amount", "currency", 19_800_000, "Construction loan commitment: $19,800,000."),
+    ("construction_costs.total_project_cost", "currency", 9_000_000,
+     "TOTAL LAND, CONSTRUCTION, FINANCING, AND SOFT COSTS $9,000,000"),
+    ("construction_costs.total_project_cost", "currency", 9_000_000, "Total Uses Of Capital $9,000,000"),
+    ("construction_costs.financing_costs", "currency", 123_456, "Financing Expenses $123,456"),
+    ("financial_projections.amortizing_debt_service", "currency", 345_678, "Payment (Amm) $345,678"),
+    ("financial_projections.interest_only_debt_service", "currency", 234_567, "Payment (I/O) $234,567"),
+])
+def test_established_visible_labels_and_pilot_sentences_do_not_require_ocr(tmp_path, monkeypatch, path, unit, value, quote):
+    doc = original(tmp_path, lambda page: page.insert_text((40, 100), quote, fontsize=9))
+    monkeypatch.setattr(verification, "_ocr_words", lambda page: (_ for _ in ()).throw(AssertionError("unnecessary OCR")))
+    result = check(doc, value, quote, path, unit)
+    assert result["status"] == "verified", result
+    assert result["method"] == "native_geometry_and_render"
+
+
 @pytest.mark.parametrize("mode", ["invisible", "zero opacity", "white", "covered"])
 def test_invisible_or_occluded_extracted_numbers_cannot_be_approved(tmp_path, mode):
     def draw(page):
@@ -96,6 +123,21 @@ def test_a_hidden_label_cannot_borrow_a_visible_number(tmp_path):
         page.insert_text((40, 100), "Minimum Investment", render_mode=3)
         page.insert_text((320, 100), "$25,000")
     assert check(original(tmp_path, draw), 25_000, "Minimum Investment $25,000", "deal_structure.minimum_investment")["status"] == "needs_review"
+
+
+def test_a_later_scenario_column_needs_a_matching_original_header(tmp_path):
+    def draw(page):
+        page.insert_text((260, 75), "Year 1")
+        page.insert_text((430, 75), "Year 5")
+        page.insert_text((40, 100), "Project IRR")
+        page.insert_text((260, 100), "12.0%")
+        page.insert_text((430, 100), "18.0%")
+    doc = original(tmp_path, draw)
+    citation = {"source_page": 1, "source_excerpt": "Project IRR 18.0%"}
+    options = {"field_path": "target_returns.target_irr", "unit": "percent"}
+    assert verification.verify_pdf_number(doc, citation, 18, **options)["status"] == "needs_review"
+    assert verification.verify_pdf_number(doc, {**citation, "source_column_label": "Year 5"}, 18, **options)["status"] == "verified"
+    assert verification.verify_pdf_number(doc, {**citation, "source_column_label": "Year 1"}, 18, **options)["status"] == "needs_review"
 
 
 def test_pdf_table_locator_is_applied_to_original_cell_not_an_adjacent_value(tmp_path, monkeypatch):
@@ -155,6 +197,26 @@ def test_ocr_failure_is_explicitly_unchecked(tmp_path, monkeypatch):
     monkeypatch.setattr(verification, "_ocr_words", lambda page: ((), "ocr_unavailable"))
     result = check(doc, 600_000, "Total Project Cost $600,000")
     assert result["status"] != "verified" and result["code"] == "ocr_unavailable"
+
+
+def test_shared_review_budget_bounds_ocr_pages_and_reuses_the_same_page(tmp_path, monkeypatch):
+    filename = tmp_path / "three-pages.pdf"
+    with fitz.open() as pdf:
+        for _ in range(3):
+            pdf.new_page(width=600, height=800)
+        pdf.save(filename)
+    doc = SimpleNamespace(filename=filename.name, file_path=str(filename),
+                          file_sha256=hashlib.sha256(filename.read_bytes()).hexdigest(), extraction_quality={})
+    calls = []
+    monkeypatch.setattr(verification, "_ocr_words", lambda page: (calls.append(page.number) or (), ""))
+    budget = {"max_ocr_pages": 2}
+    results = []
+    for page in (1, 1, 2, 3):
+        results.append(verification.verify_pdf_number(doc, {"source_page": page, "source_excerpt": "Total Project Cost $600,000"},
+                                                      600_000, field_path="deal_structure.total_project_cost", unit="currency", budget=budget))
+    assert calls == [0, 1]
+    assert results[-1]["code"] == "ocr_budget"
+    assert all(result["status"] != "verified" for result in results)
 
 
 def test_missing_original_legacy_hash_and_changed_bytes_are_distinct(tmp_path):

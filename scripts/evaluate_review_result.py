@@ -7,6 +7,8 @@ source_sha256 mapping each active document ID to its SHA-256) and expected_facts
 Approved expectations must include value, identity, and evidence. Evidence is a
 list of acceptable exact locators, each with source_doc_id and source_page or
 source_sheet and source_cell. Include all three PDF table coordinates if needed.
+With no --result, evaluate the app's saved draft from a snapshot captured
+immediately after generating the draft and before approving it.
 This script neither contacts a provider nor publishes a draft.
 """
 
@@ -27,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.services.analysis import FactIdentity, RETURN_CONTEXT_FIELDS, identity, valid_number
 from app.services.document_versions import review_documents
 from app.services.review_drafts import (
-    FIELDS, MAX_RESULT_BYTES, ReviewResult, package_identity, review_draft_record, validate_rows,
+    DRAFT_KEY, FIELDS, MAX_RESULT_BYTES, ReviewResult, package_identity, review_draft_record, validate_rows,
 )
 from app.services.source_evidence import normalized_text
 from scripts.replay_staging import json_value
@@ -115,6 +117,10 @@ def _location(evidence):
     return tuple(evidence.get(key) for key in _LOCATOR)
 
 
+def _positive_int(number):
+    return type(number) is int and number > 0
+
+
 def _verify_labels(labels, active_hashes):
     review, expected = labels.get("label_review", {}), labels.get("expected_facts", {})
     if not active_hashes or not (
@@ -146,32 +152,35 @@ def _verify_labels(labels, active_hashes):
             raise EvaluationInputError(f"Approved labels need at least one exact source locator for {path}.")
         for locator in locators:
             doc_id, page, sheet, cell, table, table_row, table_col = _location(locator)
-            positive_int = lambda number: type(number) is int and number > 0
-            pdf = positive_int(page) and sheet is None and cell is None
-            workbook = page is None and isinstance(sheet, str) and bool(sheet.strip()) and isinstance(cell, str) and re.fullmatch(r"[A-Z]{1,3}[1-9]\d*", cell)
+            pdf = _positive_int(page) and sheet is None and cell is None
+            workbook = (page is None and isinstance(sheet, str) and bool(sheet.strip())
+                        and isinstance(cell, str) and re.fullmatch(r"[A-Z]{1,3}[1-9]\d*", cell))
             table_locator = (table, table_row, table_col)
-            if (not positive_int(doc_id) or str(doc_id) not in active_hashes
+            if (not _positive_int(doc_id) or str(doc_id) not in active_hashes
                     or set(locator) - set(_LOCATOR) or not (pdf or workbook)
-                    or any(part is not None for part in table_locator) and not (pdf and all(map(positive_int, table_locator)))):
+                    or any(part is not None for part in table_locator)
+                    and not (pdf and all(map(_positive_int, table_locator)))):
                 raise EvaluationInputError(f"An approved label has an invalid source locator for {path}.")
     return expected
 
 
-def evaluate(deal, documents, active_hashes, labels, result, *, provider="codex"):
+def evaluate(deal, documents, active_hashes, labels, result, *, provider="codex", recovered_paths=None):
     """Return only public field identifiers and benchmark counts."""
     expected = _verify_labels(labels, active_hashes)
     if result.package_id != package_identity(deal, documents):
-        raise EvaluationInputError("The submitted review targets a different source packet or deal revision.")
-    draft = review_draft_record(deal, documents, result, provider)
-    rows = validate_rows(
-        deal, documents, ReviewResult.model_validate(draft["result"]), recovered_paths=draft.get("recovered_paths", ()),
-    )
+        raise EvaluationInputError("The submitted review targets a different source packet or different deal inputs.")
+    if recovered_paths is None:
+        draft = review_draft_record(deal, documents, result, provider)
+        result = ReviewResult.model_validate(draft["result"])
+        recovered_paths = draft.get("recovered_paths", ())
+    rows = validate_rows(deal, documents, result, recovered_paths=recovered_paths)
     by_path = defaultdict(list)
     for row in rows:
         by_path[row["path"]].append(row)
 
     report = {"provider": provider, "provider_calls": 0, "database_writes": 0,
               "labeled_fields": len(expected), "failed": 0, "false_approvals": 0,
+              "false_selectable_conflicts": 0,
               "missed_expected_approvals": 0, "wrong_values": 0, "wrong_scope": 0,
               "wrong_source": 0, "unlabeled_approval_ready_paths": 0, "checks": []}
     for path, label in expected.items():
@@ -194,6 +203,7 @@ def evaluate(deal, documents, active_hashes, labels, result, *, provider="codex"
         passed = statuses_agree and all(value is not False for value in (correct_value, correct_scope, correct_source))
         report["failed"] += not passed
         report["false_approvals"] += actual == "approved" and not passed
+        report["false_selectable_conflicts"] += actual == "conflict" and expected_status in {"blocked", "missing"}
         report["missed_expected_approvals"] += expected_status == "approved" and actual != "approved"
         report["checks"].append({
             "path": path, "expected": expected_status, "actual": actual, "passed": passed,
@@ -215,21 +225,28 @@ def main():
     parser.add_argument("--uploads", type=Path, help="Approved originals directory for --database.")
     parser.add_argument("--deal-id", type=int, required=True)
     parser.add_argument("--expected", type=Path, required=True)
-    parser.add_argument("--result", type=Path, required=True)
-    parser.add_argument("--provider", choices=("codex", "openai"), default="codex")
+    parser.add_argument("--result", type=Path, help="Fresh provider JSON. Omit to use the saved draft in the private database.")
+    parser.add_argument("--provider", choices=("codex", "openai"))
     args = parser.parse_args()
     if bool(args.database) != bool(args.uploads):
         parser.error("Use --database with --uploads, or --snapshot by itself.")
     try:
         labels = json.loads(_private_path(args.expected).read_text(encoding="utf-8"))
-        result_file = _private_path(args.result)
-        with result_file.open("rb") as stream:
-            payload = stream.read(MAX_RESULT_BYTES + 1)
-        if len(payload) > MAX_RESULT_BYTES:
-            raise EvaluationInputError("The review JSON is larger than the app's review input limit.")
-        result = ReviewResult.model_validate_json(payload)
         case = load_case(args.deal_id, snapshot=args.snapshot, database=args.database, uploads=args.uploads)
-        report = evaluate(*case, labels, result, provider=args.provider)
+        if args.result:
+            with _private_path(args.result).open("rb") as stream:
+                payload = stream.read(MAX_RESULT_BYTES + 1)
+            if len(payload) > MAX_RESULT_BYTES:
+                raise EvaluationInputError("The review JSON is larger than the app's review input limit.")
+            result = ReviewResult.model_validate_json(payload)
+            report = evaluate(*case, labels, result, provider=args.provider or "codex")
+        else:
+            draft = case[0].metrics.get(DRAFT_KEY) or {}
+            provider = draft.get("provider")
+            if provider not in {"codex", "openai"} or (args.provider and args.provider != provider):
+                raise EvaluationInputError("The private copy has no saved draft for the requested provider.")
+            result = ReviewResult.model_validate(draft.get("result"))
+            report = evaluate(*case, labels, result, provider=provider, recovered_paths=draft.get("recovered_paths", ()))
     except EvaluationInputError as error:
         parser.exit(2, f"{error}\n")
     except (ValidationError, ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError, sqlite3.Error):

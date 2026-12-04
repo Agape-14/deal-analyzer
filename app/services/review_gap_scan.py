@@ -14,6 +14,8 @@ _LABEL_PATHS = {
     "total project cost": "construction_costs.total_project_cost",
     "minimum investment": "deal_structure.minimum_investment",
     "minimum commitment": "deal_structure.minimum_investment",
+    "minimum lp commitment": "deal_structure.minimum_investment",
+    "minimum subscription": "deal_structure.minimum_investment",
 }
 _PATHS = set(_LABEL_PATHS.values())
 _COUNT_PATH = "project_details.unit_count"
@@ -34,13 +36,14 @@ _VALUE_COLUMNS = {"units", "count", "quantity", "total units", "total", "cost", 
 
 
 def _number(path, text, *, explicit_currency=False):
+    text = text.strip().removesuffix(".")
     if path == _COUNT_PATH:
-        match = _COUNT.fullmatch(text.strip())
+        match = _COUNT.fullmatch(text)
         if match:
             value = float(match[1].replace(",", ""))
             return (value, None) if 0 < value <= 1_000_000 else None
         return None
-    match = _MONEY.fullmatch(text.strip())
+    match = _MONEY.fullmatch(text)
     if not match or not (explicit_currency or match[1] or match[3]):
         return None
     if match[1] == "$" and not (explicit_currency or match[3]):

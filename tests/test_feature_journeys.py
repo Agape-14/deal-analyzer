@@ -85,9 +85,10 @@ async def test_return_values_agree_in_detail_compare_and_exports(client):
     assert "A < B & C" in text
 
 
-async def test_excel_exports_signed_reviewed_budget_components(client):
+async def test_excel_exports_signed_reviewed_budget_components(client, tmp_path):
     from app.database import async_session
     from app.models import DealDocument
+    from app.services.document_context import sha256_file
 
     deal = await new_deal(client, "Reviewed development")
     other = await new_deal(client, "Pending review")
@@ -107,14 +108,21 @@ async def test_excel_exports_signed_reviewed_budget_components(client):
     }
     quotes = {label: f"{label} {'-' if value < 0 else ''}${abs(value):,}" for label, (_, value) in amounts.items()}
     project_rows = [
-        ("unit_count", 20, "Total Units 20."),
+        ("unit_count", 20, "Total Units 20"),
         ("construction_start", "July 2027", "Construction start: July 2027."),
     ]
+    source_lines = [*quotes.values(), *(quote for _, _, quote in project_rows)]
+    original = tmp_path / "synthetic-budget.pdf"
+    with fitz.open() as document:
+        page = document.new_page()
+        for index, line in enumerate(source_lines):
+            page.insert_text((72, 72 + index * 18), line)
+        document.save(original)
     async with async_session() as db:
         doc = DealDocument(
-            deal_id=deal, filename="synthetic-budget.pdf", file_path="synthetic-budget.pdf",
-            file_sha256="a" * 64, page_count=1,
-            extracted_text="--- Page 1 ---\n" + "\n".join([*quotes.values(), *(quote for _, _, quote in project_rows)]),
+            deal_id=deal, filename=original.name, file_path=str(original),
+            file_sha256=sha256_file(str(original)), page_count=1,
+            extracted_text="--- Page 1 ---\n" + "\n".join(source_lines),
         )
         db.add(doc)
         await db.commit()
@@ -133,7 +141,7 @@ async def test_excel_exports_signed_reviewed_budget_components(client):
     })
     assert loaded.status_code == 200, loaded.text
     draft = loaded.json()
-    assert all(not row["issue"] for row in draft["draft"]["rows"])
+    assert all(not row["issue"] for row in draft["draft"]["rows"]), draft["draft"]["rows"]
     saved = await client.post(f"{review}/approve", json={
         "draft_id": draft["draft"]["id"], "expected_revision": draft["revision"],
         "paths": [fact["path"] for fact in facts],
