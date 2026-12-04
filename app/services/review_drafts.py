@@ -15,6 +15,9 @@ from app.services.data_integrity import is_path_locked, now_iso
 from app.services.document_context import documents_fingerprint
 from app.services.document_versions import document_payloads, review_documents
 from app.services.pdf_evidence_validation import verify_pdf_number
+from app.services.pdf_timeline_evidence import (
+    estimated_completion_from_pdf, is_timeline_completion_citation, recover_pdf_completion_dates,
+)
 from app.services.source_evidence import fact_scope_error, fresh_audit_evidence, normalized_text, numeric_quote_error
 from app.services.review_coverage import GROUP_LABELS, GROUP_REVIEWS_KEY, source_reading
 from app.services.review_findings import SourceFinding, finding_rows, findings_output_schema
@@ -249,7 +252,22 @@ def _pdf_ocr_cost_page(fact, unit, documents):
     )
 
 
+def _timeline_completion(fact):
+    return (
+        fact.source_page is not None
+        and not any((fact.source_sheet, fact.source_cell, fact.source_table_index,
+                     fact.source_table_row, fact.source_table_column))
+        and is_timeline_completion_citation(fact.path, fact.value, fact.source_excerpt)
+    )
+
+
 def _original_source_check(fact, unit, source, citation, cell_text, workbook, pdf_budget):
+    if _timeline_completion(fact):
+        verified = source is not None and estimated_completion_from_pdf(source, fact.source_page) == fact.value
+        detail = ("The original estimated timeline aligns this completion month with its year." if verified else
+                  "The original estimated timeline does not verify this completion month and year.")
+        citation.update(source_pdf_status="verified" if verified else "needs_review", source_pdf_note=detail)
+        return "" if verified else detail
     if source is None:
         return ""
     if fact.source_sheet and fact.source_cell:
@@ -278,7 +296,7 @@ def _original_source_check(fact, unit, source, citation, cell_text, workbook, pd
     return ""
 
 
-def validate_rows(deal, docs, result, *, recovered_paths=()):
+def _fact_rows(deal, docs, facts, *, source_checks=None):
     manifest = document_manifest(docs)
     sources = review_documents(docs)
     sources_by_id = {source.id: source for source in sources}
@@ -286,9 +304,8 @@ def validate_rows(deal, docs, result, *, recovered_paths=()):
     current = flatten(metrics)
     current_contexts = metrics.get("_fact_context") or {}
     rows = []
-    workbook = WorkbookCellEvidence()
-    pdf_budget = {"max_ocr_pages": 4}
-    for fact in result.facts:
+    workbook, pdf_budget = source_checks or (WorkbookCellEvidence(), {"max_ocr_pages": 4})
+    for fact in facts:
         path = fact.path
         unit, label = FIELDS.get(path, ("", path))
         value = fact.value
@@ -316,13 +333,44 @@ def validate_rows(deal, docs, result, *, recovered_paths=()):
                                if getattr(proposed_identity, key).casefold() in {"", "unspecified", "unknown"}]
         rows.append({"path": path, "label": label, "unit": unit, "value": value,
                      "current": saved, "context_changed": saved is not None and context_changed,
-                     "missing_context": missing_context, "recovered": path in recovered_paths,
+                     "missing_context": missing_context,
                      "evidence": citation, "context": context, "issue": issue})
-    _annotate_conflict_candidates(rows, metrics)
     return rows
 
 
-def _annotate_conflict_candidates(rows, metrics):
+def _fact_id(fact):
+    return digest(fact.model_dump())
+
+
+def _original_verified(row):
+    evidence = row["evidence"]
+    return not row["issue"] and (
+        evidence.get("source_pdf_status") == "verified"
+        or evidence.get("source_cell_status") in {"literal", "cached_formula"}
+    )
+
+
+def validate_rows(deal, docs, result, *, recovered_paths=(), second_pass_ids=()):
+    rows = _fact_rows(deal, docs, result.facts)
+    recovered_paths = set(recovered_paths)
+    second_pass_ids = set(second_pass_ids)
+    repaired = set()
+    for fact, row in zip(result.facts, rows):
+        second_pass = bool(second_pass_ids) and _fact_id(fact) in second_pass_ids
+        row["recovered"] = fact.path in recovered_paths or second_pass
+        if second_pass:
+            repaired.add(id(row))
+    _annotate_conflict_candidates(rows, deal.metrics or {}, repaired)
+    return rows
+
+
+def _row_identity(row):
+    return tuple(normalized_text(part) for part in identity(
+        row["path"], row["unit"], row["context"],
+    ).model_dump().values())
+
+
+def _annotate_conflict_candidates(rows, metrics, repaired_rows):
     by_path = defaultdict(list)
     for row in rows:
         by_path[row["path"]].append(row)
@@ -330,30 +378,37 @@ def _annotate_conflict_candidates(rows, metrics):
     for path, candidates in by_path.items():
         if len(candidates) < 2:
             continue
-        identities = {
-            tuple(normalized_text(part) for part in identity(path, row["unit"], row["context"]).model_dump().values())
-            for row in candidates
-            if row["unit"]
-        }
+        repaired = [row for row in candidates if id(row) in repaired_rows and _original_verified(row)]
+        rejected = [row for row in candidates if id(row) not in repaired_rows and row["issue"]]
+        # Keep the prior diagnostic visible. A second citation for the same
+        # value and scope fixes the evidence without creating a numeric conflict.
+        second_pass = bool(repaired) and len(repaired) + len(rejected) == len(candidates)
+        if second_pass and len(repaired) == 1 and all(
+            row["value"] == repaired[0]["value"] and _row_identity(row) == _row_identity(repaired[0])
+            for row in rejected
+        ):
+            continue
+        eligible = repaired if second_pass else candidates
+        identities = {_row_identity(row) for row in eligible if row["unit"]}
         values = {
             normalized_text(row["value"]) if isinstance(row["value"], str) else row["value"]
-            for row in candidates
+            for row in eligible
         }
         citations = {
             tuple(normalized_text(row["evidence"].get(key)) for key in (
                 "source_doc_id", "source_document_hash", "source_page", "source_sheet", "source_cell",
                 "source_table_index", "source_table_row", "source_table_column", "source_excerpt",
             ))
-            for row in candidates
+            for row in eligible
         }
         group_issue = ""
         if is_path_locked(metrics, path):
             group_issue = "An analyst locked this field. Review the lock before choosing a value."
-        elif len(identities) != 1 or any(row["missing_context"] for row in candidates):
+        elif len(identities) != 1 or any(row["missing_context"] for row in eligible):
             group_issue = "Confirm that these options use the same scope, period, and units before choosing."
-        elif len(values) < 2 or len(citations) != len(candidates):
+        elif (len(eligible) > 1 and len(values) < 2) or len(citations) != len(eligible):
             group_issue = "Choose between distinct values with separate source citations."
-        elif any(row["issue"] for row in candidates):
+        elif any(row["issue"] for row in eligible):
             group_issue = "Check the cited options before choosing a value."
         for index, row in enumerate(candidates):
             row["candidate_id"] = digest([path, index, row["value"], row["context"], row["evidence"]])
@@ -395,7 +450,9 @@ def _row_issue(fact, unit, citation, source_issue, context, metrics, current, *,
         match = re.search(r"(?<![A-Za-z0-9])" + cell + r"\s*=([^|\r\n]*)", quote, re.I)
         quote = match[1] if match else ""
     if unit == "text":
-        if not isinstance(value, str) or not value.strip() or normalized_text(value) not in normalized_text(quote):
+        if not isinstance(value, str) or not value.strip():
+            return "The quoted source does not contain the proposed text."
+        if not _timeline_completion(fact) and normalized_text(value) not in normalized_text(quote):
             return "The quoted source does not contain the proposed text."
         return ""
     if isinstance(value, str) or valid_number(path, value, unit) is None:
@@ -416,24 +473,58 @@ def _row_issue(fact, unit, citation, source_issue, context, metrics, current, *,
     return error or fact_scope_error(path, dimensions, citation)
 
 
-def draft_record(result, provider, usage=None, *, recovered_paths=()):
+def draft_record(result, provider, usage=None, *, recovered_paths=(), second_pass_ids=()):
     payload = result.model_dump()
     record = {"id": digest(payload), "provider": provider, "result": payload, "usage": usage}
     if recovered_paths:
         record["recovered_paths"] = sorted(set(recovered_paths))
+    if second_pass_ids:
+        current = sorted(set(second_pass_ids).intersection(_fact_id(fact) for fact in result.facts))
+        if current:
+            record["second_pass_ids"] = current
+            record["id"] = digest({"result": payload, "second_pass_ids": current})
     return record
+
+
+def _second_pass_facts(deal, docs, incoming, candidates):
+    paths = {fact.path for fact in candidates}
+    if not paths:
+        return []
+    # Limit the extra source checks to paths with an applicable local candidate.
+    # Share the file checks and OCR allowance between both batches.
+    source_checks = WorkbookCellEvidence(), {"max_ocr_pages": 4}
+    incoming_rows = _fact_rows(deal, docs, [fact for fact in incoming if fact.path in paths],
+                               source_checks=source_checks)
+    supported = {row["path"] for row in incoming_rows if not row["issue"]}
+    candidates = [fact for fact in candidates if fact.path not in supported]
+    verified_rows = _fact_rows(deal, docs, candidates, source_checks=source_checks)
+    unverified = {row["path"] for row in verified_rows if not _original_verified(row)}
+    # If a source option could not be checked, a single remaining option is
+    # not enough evidence to present the path as an uncomplicated recovery.
+    return [fact for fact in candidates if fact.path not in unverified]
 
 
 def review_draft_record(deal, docs, result, provider, usage=None):
     """Use the same local gap check for imported and paid reviews."""
-    existing = {path for path, values in flatten(deal.metrics or {}).items()
+    metrics = deal.metrics or {}
+    existing = {path for path, values in flatten(metrics).items()
                 if any(value is not None and value != "" for value in values)}
-    existing.update(fact.path for fact in result.facts)
-    recovered = recover_labeled_facts(review_documents(docs), existing, deal.property_type)
-    if recovered and len(result.facts) + len(recovered) <= MAX_FACTS:
-        facts = [*result.facts, *(ReviewFact.model_validate(row) for row in recovered)]
+    incoming = {fact.path for fact in result.facts}
+    # Preserve the project-cost alias guard for imported structure totals.
+    existing.update(incoming & {"deal_structure.total_project_cost"})
+    sources = review_documents(docs)
+    proposals = recover_labeled_facts(sources, existing, deal.property_type)
+    if "project_details.completion_date" not in incoming and not is_path_locked(metrics, "project_details.completion_date"):
+        proposals.extend(recover_pdf_completion_dates(sources, existing))
+    candidates = [ReviewFact.model_validate(row) for row in proposals if not is_path_locked(metrics, row["path"])]
+    recovered = [fact for fact in candidates if fact.path not in incoming]
+    retries = [fact for fact in candidates if fact.path in incoming and FIELDS[fact.path][0] in {"count", "currency"}]
+    second_pass = _second_pass_facts(deal, docs, result.facts, retries)
+    if (recovered or second_pass) and len(result.facts) + len(recovered) + len(second_pass) <= MAX_FACTS:
+        facts = [*result.facts, *recovered, *second_pass]
         result = result.model_copy(update={"facts": facts})
-        return draft_record(result, provider, usage, recovered_paths=[row["path"] for row in recovered])
+        return draft_record(result, provider, usage, recovered_paths=[fact.path for fact in recovered],
+                            second_pass_ids=[_fact_id(fact) for fact in second_pass])
     return draft_record(result, provider, usage)
 
 
@@ -461,7 +552,10 @@ def draft_view(deal, docs):
         return {"draft": None, "revision": deal.revision}
     result = ReviewResult.model_validate(draft["result"])
     stale = result.package_id != package_identity(deal, docs)
-    rows = [] if stale else validate_rows(deal, docs, result, recovered_paths=draft.get("recovered_paths", ()))
+    rows = [] if stale else validate_rows(
+        deal, docs, result, recovered_paths=draft.get("recovered_paths", ()),
+        second_pass_ids=draft.get("second_pass_ids", ()),
+    )
     findings, return_check = [], None
     if not stale and (result.findings or result.return_crosscheck is not None):
         manifest = document_manifest(docs)

@@ -500,10 +500,13 @@ test('new deal recovers an omitted workbook value through Codex paste, Summary, 
     await expect(apply).toBeEnabled();
     await expect(page.getByRole('checkbox', { name: 'Stabilized NOI differs', exact: true })).toBeChecked();
     await expect(page.getByRole('checkbox', { name: 'Save cash-flow check', exact: true })).toBeChecked();
-    await page.getByText('9 of 9 cited values selected', { exact: true }).click();
-    await expect(page.getByText('Found by the missing-field scan.', { exact: true })).toBeVisible();
-    const exceptionList = page.getByRole('region', { name: 'Review exceptions', exact: true });
-    const conflict = exceptionList.getByRole('group', { name: /stabilized noi conflicting values/i });
+    const readyValues = page.getByRole('region', { name: 'Ready to apply', exact: true });
+    await readyValues.getByText('9 of 9 selected', { exact: true }).click();
+    await expect(readyValues.getByRole('checkbox', { checked: true })).toHaveCount(9);
+    await expect(readyValues.getByText('Found by the missing-field scan.', { exact: true })).toBeVisible();
+    const decisions = page.getByRole('region', { name: 'Needs a decision', exact: true });
+    await expect(decisions.getByRole('group')).toHaveCount(1);
+    const conflict = decisions.getByRole('group', { name: /stabilized noi conflicting values/i });
     const pdfValue = conflict.getByRole('radio', { name: '2,040,000 from pilot-offering.pdf' });
     const workbookValue = conflict.getByRole('radio', { name: '2,160,000 from pilot-underwriting.xlsx' });
     await expect(pdfValue).toBeEnabled();
@@ -773,7 +776,10 @@ test('new deal recovers an omitted workbook value through Codex paste, Summary, 
       context_changed: true, missing_context: ['return period'],
     });
     await dealPage(page, id, 'documents');
-    const unchecked = page.getByRole('region', {name: 'Review exceptions'}).getByRole('checkbox', {name: /cash.on.cash/i});
+    const sourceChecks = page.getByRole('region', { name: 'Source checks', exact: true });
+    await expect(sourceChecks.getByText('Confirm the return period before approving this return.', { exact: true })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Needs a decision', exact: true })).toHaveCount(0);
+    const unchecked = sourceChecks.getByRole('checkbox', {name: /cash.on.cash/i});
     await expect(unchecked).not.toBeChecked();
     await expect(page.getByRole('button', {name: 'Apply selected values'})).toBeDisabled();
 
