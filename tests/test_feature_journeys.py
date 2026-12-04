@@ -141,7 +141,8 @@ async def test_excel_exports_signed_reviewed_budget_components(client, tmp_path)
     })
     assert loaded.status_code == 200, loaded.text
     draft = loaded.json()
-    assert all(not row["issue"] for row in draft["draft"]["rows"]), draft["draft"]["rows"]
+    issues = [(row["path"], row["issue"]) for row in draft["draft"]["rows"] if row["issue"]]
+    assert not issues, issues
     saved = await client.post(f"{review}/approve", json={
         "draft_id": draft["draft"]["id"], "expected_revision": draft["revision"],
         "paths": [fact["path"] for fact in facts],

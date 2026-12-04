@@ -648,7 +648,7 @@ async def test_pdf_table_citation_checks_the_selected_cell_and_only_flags_affect
     from app.services.review_drafts import ReviewResult, validate_rows
 
     row_quote = "Table 1 row 2 | Item=Construction loan | Commitment=$160,000 | Peak balance=$180,000"
-    doc = SimpleNamespace(id=1, filename="synthetic-table.pdf", page_count=1, file_sha256="",
+    doc = SimpleNamespace(id=1, filename="synthetic-table.pdf", page_count=1, file_sha256="", content_fingerprint="",
                           extracted_text=f"--- Page 1 ---\n{row_quote}", extraction_quality={
         "pdf_tables": [{
             "page": 1, "table_index": 1, "column_labels": ["Item", "Commitment", "Peak balance"],
